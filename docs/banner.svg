@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-label="Hollr: every customer, every channel, one calm inbox">
+  <defs>
+    <style>
+      .t{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif}
+    </style>
+    <clipPath id="card"><rect x="760" y="58" width="452" height="304" rx="18"/></clipPath>
+  </defs>
+  <rect width="1280" height="420" fill="#1B1F3B"/>
+  <!-- mark -->
+  <g transform="translate(72 84)">
+    <rect width="64" height="64" rx="15" fill="#FFC83D"/>
+    <path d="M15 18.5A5.5 5.5 0 0 1 20.5 13h23A5.5 5.5 0 0 1 49 18.5v17a5.5 5.5 0 0 1-5.5 5.5H31l-9.4 8c-1 .9-2.6.2-2.6-1.2V41h1.5A5.5 5.5 0 0 1 15 35.5v-17Z" fill="#1B1F3B"/>
+    <path d="M27 21v12M37 21v12M27 27h10" stroke="#FFC83D" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <text x="152" y="134" class="t" font-size="58" font-weight="800" letter-spacing="-2.5" fill="#fff">hollr</text>
+  <text x="72" y="222" class="t" font-size="40" font-weight="800" letter-spacing="-1.2" fill="#fff">Every customer, every channel,</text>
+  <text x="72" y="268" class="t" font-size="40" font-weight="800" letter-spacing="-1.2" fill="#fff">one calm inbox.</text>
+  <text x="72" y="312" class="t" font-size="19" fill="#B6B9D3">Open-source support desk. One binary. AI that acts. Arabic built in.</text>
+  <!-- channel pills -->
+  <g class="t" font-size="15" font-weight="600">
+    <rect x="72" y="340" width="86" height="30" rx="15" fill="#FFC83D"/><text x="115" y="360" text-anchor="middle" fill="#1B1F3B">Live chat</text>
+    <rect x="166" y="340" width="62" height="30" rx="15" fill="none" stroke="#4A4F72"/><text x="197" y="360" text-anchor="middle" fill="#C9CBE0">Email</text>
+    <rect x="236" y="340" width="98" height="30" rx="15" fill="none" stroke="#4A4F72"/><text x="285" y="360" text-anchor="middle" fill="#C9CBE0">WhatsApp</text>
+    <rect x="342" y="340" width="100" height="30" rx="15" fill="none" stroke="#4A4F72"/><text x="392" y="360" text-anchor="middle" fill="#C9CBE0">Instagram</text>
+    <rect x="450" y="340" width="104" height="30" rx="15" fill="none" stroke="#4A4F72"/><text x="502" y="360" text-anchor="middle" fill="#C9CBE0">Messenger</text>
+    <rect x="562" y="340" width="96" height="30" rx="15" fill="none" stroke="#4A4F72"/><text x="610" y="360" text-anchor="middle" fill="#C9CBE0">Telegram</text>
+  </g>
+  <!-- inbox card with wait meters -->
+  <rect x="760" y="58" width="452" height="304" rx="18" fill="#fff"/>
+  <g clip-path="url(#card)" class="t">
+    <rect x="760" y="58" width="452" height="54" fill="#F7F7F2"/>
+    <text x="784" y="92" font-size="17" font-weight="750" fill="#1B1F3B">All conversations</text>
+    <rect x="1104" y="74" width="84" height="22" rx="11" fill="#1B1F3B"/><text x="1146" y="90" font-size="12" font-weight="700" text-anchor="middle" fill="#FFC83D">3 waiting</text>
+    <!-- row 1 -->
+    <circle cx="800" cy="146" r="16" fill="#3B4A8F"/><text x="800" y="151" font-size="12" font-weight="700" text-anchor="middle" fill="#fff">LH</text>
+    <text x="828" y="141" font-size="15" font-weight="700" fill="#1B1F3B">Layla Haddad</text>
+    <text x="828" y="161" font-size="13" fill="#6B6F86">Does GameHarbor work offline on iPad?</text>
+    <text x="1188" y="141" font-size="12" text-anchor="end" fill="#9A9DB0">2m</text>
+    <rect x="760" y="181" width="72" height="4" fill="#F5DD8E"/>
+    <line x1="760" y1="185" x2="1212" y2="185" stroke="#E3E4DC"/>
+    <!-- row 2 -->
+    <circle cx="800" cy="219" r="16" fill="#0F8B8D"/><text x="800" y="224" font-size="12" font-weight="700" text-anchor="middle" fill="#fff">نش</text>
+    <text x="1188" y="214" font-size="15" font-weight="700" text-anchor="start" fill="#1B1F3B" direction="rtl">نورة الشامسي</text>
+    <text x="1188" y="234" font-size="13" text-anchor="start" fill="#6B6F86" direction="rtl">هل تقدمون خدمات تسويق لمطعم في دبي؟</text>
+    <text x="828" y="214" font-size="12" fill="#9A9DB0">18m</text>
+    <rect x="760" y="254" width="210" height="4" fill="#FFC83D"/>
+    <line x1="760" y1="258" x2="1212" y2="258" stroke="#E3E4DC"/>
+    <!-- row 3 -->
+    <circle cx="800" cy="292" r="16" fill="#A33B4B"/><text x="800" y="297" font-size="12" font-weight="700" text-anchor="middle" fill="#fff">RM</text>
+    <text x="828" y="287" font-size="15" font-weight="700" fill="#1B1F3B">Rohan Mehta</text>
+    <rect x="938" y="274" width="58" height="18" rx="9" fill="#E5484D"/><text x="967" y="287" font-size="11" font-weight="700" text-anchor="middle" fill="#fff">Urgent</text>
+    <text x="828" y="307" font-size="13" fill="#6B6F86">Paid for a charger, no confirmation email</text>
+    <text x="1188" y="287" font-size="12" text-anchor="end" fill="#9A9DB0">2h</text>
+    <rect x="760" y="327" width="380" height="4" fill="#E5484D"/>
+    <line x1="760" y1="331" x2="1212" y2="331" stroke="#E3E4DC"/>
+    <text x="784" y="352" font-size="12" fill="#9A9DB0">The bar under each row grows the longer a customer waits.</text>
+  </g>
+</svg>

@@ -1,0 +1,15 @@
+# Single container with embedded SQLite. For Postgres, set HOLLR_DATABASE_URL.
+services:
+  hollr:
+    build: .
+    image: ghcr.io/aijacob/hollr:latest
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    environment:
+      HOLLR_URL: "http://localhost:9000"
+      # HOLLR_DATABASE_URL: "postgres://hollr:hollr@db:5432/hollr?sslmode=disable"
+    volumes:
+      - hollr-data:/data
+volumes:
+  hollr-data:

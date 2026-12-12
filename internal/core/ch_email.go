@@ -1,0 +1,531 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"mime/quotedprintable"
+	"net"
+	"net/smtp"
+	"net/textproto"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/emersion/go-imap"
+	"github.com/emersion/go-imap/client"
+	_ "github.com/emersion/go-message/charset"
+	"github.com/emersion/go-message/mail"
+)
+
+type emailChannel struct{ a *App }
+
+// ---- outbound ----
+
+func (c *emailChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation, contact *Contact, msg *Message) (string, error) {
+	var cfg EmailConfig
+	_ = inbox.Decode(&cfg)
+	if contact.Email == "" {
+		return "", PermanentError{"the contact has no email address"}
+	}
+	domain := "hollr.local"
+	if at := strings.LastIndex(cfg.Address, "@"); at > 0 {
+		domain = cfg.Address[at+1:]
+	}
+	msgID := fmt.Sprintf("hollr.%s@%s", msg.ID, domain)
+
+	// Thread onto the customer's latest email.
+	var refs []string
+	if conv.ExternalRef != "" {
+		refs = append(refs, conv.ExternalRef)
+	}
+	var lastIncoming string
+	_ = c.a.DB.Row(ctx, `SELECT external_id FROM messages WHERE conversation_id = ? AND external_id <> '' ORDER BY created_at DESC LIMIT 1`, conv.ID).Scan(&lastIncoming)
+	if lastIncoming != "" && lastIncoming != conv.ExternalRef {
+		refs = append(refs, lastIncoming)
+	}
+
+	subject := conv.Subject
+	if subject == "" {
+		subject = "Your conversation with " + c.a.General().Name
+	}
+	if !strings.Contains(subject, fmt.Sprintf("[#%d]", conv.Number)) {
+		subject = fmt.Sprintf("%s [#%d]", subject, conv.Number)
+	}
+	if len(refs) > 0 && !strings.HasPrefix(strings.ToLower(subject), "re:") {
+		subject = "Re: " + subject
+	}
+
+	text := msg.Content
+	htmlBody := ""
+	if msg.ContentType == "html" {
+		htmlBody = msg.Content
+		text = stripHTML(msg.Content)
+	} else {
+		htmlBody = textToHTML(msg.Content)
+	}
+	if cfg.Signature != "" {
+		text += "\n\n" + cfg.Signature
+		htmlBody += textToHTML(cfg.Signature)
+	}
+	dir := ""
+	if strings.HasPrefix(conv.Language, "ar") {
+		dir = ` dir="rtl"`
+	}
+	htmlBody = `<!doctype html><html><body` + dir + ` style="font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;font-size:15px;line-height:1.5;color:#1f2328">` +
+		htmlBody + `</body></html>`
+
+	var atts []Attachment
+	for _, at := range msg.Attachments {
+		atts = append(atts, at)
+	}
+	raw, err := c.a.buildMIME(cfg.FromName, cfg.Address, contact.DisplayName(), contact.Email, subject, msgID, refs, text, htmlBody, atts)
+	if err != nil {
+		return "", PermanentError{err.Error()}
+	}
+	if err := sendSMTP(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPassword, cfg.SMTPSecurity, cfg.Address, []string{contact.Email}, raw); err != nil {
+		var te *textproto.Error
+		if errors.As(err, &te) && te.Code >= 500 && te.Code < 600 {
+			return "", PermanentError{err.Error()}
+		}
+		return "", err
+	}
+	return msgID, nil
+}
+
+func encodeHeader(s string) string { return mime.QEncoding.Encode("utf-8", s) }
+
+func formatAddr(name, addr string) string {
+	if name == "" {
+		return "<" + addr + ">"
+	}
+	return encodeHeader(name) + " <" + addr + ">"
+}
+
+func (a *App) buildMIME(fromName, from, toName, to, subject, msgID string, refs []string, text, htmlBody string, atts []Attachment) ([]byte, error) {
+	var buf bytes.Buffer
+	h := func(k, v string) { fmt.Fprintf(&buf, "%s: %s\r\n", k, v) }
+	h("From", formatAddr(fromName, from))
+	h("To", formatAddr(toName, to))
+	h("Subject", encodeHeader(subject))
+	h("Date", time.Now().Format(time.RFC1123Z))
+	h("Message-ID", "<"+msgID+">")
+	if len(refs) > 0 {
+		var br []string
+		for _, r := range refs {
+			br = append(br, "<"+strings.Trim(r, "<>")+">")
+		}
+		h("In-Reply-To", br[len(br)-1])
+		h("References", strings.Join(br, " "))
+	}
+	h("MIME-Version", "1.0")
+	h("Auto-Submitted", "auto-replied") // stops vacation responders from looping back
+	h("X-Mailer", "Hollr/"+Version)
+
+	mixed := multipart.NewWriter(&buf)
+	h("Content-Type", `multipart/mixed; boundary="`+mixed.Boundary()+`"`)
+	buf.WriteString("\r\n")
+
+	altHeader := textproto.MIMEHeader{}
+	altBuf := &bytes.Buffer{}
+	alt := multipart.NewWriter(altBuf)
+	altHeader.Set("Content-Type", `multipart/alternative; boundary="`+alt.Boundary()+`"`)
+	for _, part := range []struct{ ct, body string }{{"text/plain", text}, {"text/html", htmlBody}} {
+		w, err := alt.CreatePart(textproto.MIMEHeader{
+			"Content-Type":              {part.ct + "; charset=utf-8"},
+			"Content-Transfer-Encoding": {"quoted-printable"},
+		})
+		if err != nil {
+			return nil, err
+		}
+		qp := quotedprintable.NewWriter(w)
+		_, _ = qp.Write([]byte(part.body))
+		_ = qp.Close()
+	}
+	_ = alt.Close()
+	w, err := mixed.CreatePart(altHeader)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = w.Write(altBuf.Bytes())
+
+	for _, at := range atts {
+		data, err := a.readAttachment(at)
+		if err != nil {
+			continue
+		}
+		w, err := mixed.CreatePart(textproto.MIMEHeader{
+			"Content-Type":              {at.Mime + `; name="` + encodeHeader(at.Filename) + `"`},
+			"Content-Disposition":       {`attachment; filename="` + encodeHeader(at.Filename) + `"`},
+			"Content-Transfer-Encoding": {"base64"},
+		})
+		if err != nil {
+			return nil, err
+		}
+		enc := base64.StdEncoding.EncodeToString(data)
+		for i := 0; i < len(enc); i += 76 {
+			end := min(i+76, len(enc))
+			_, _ = w.Write([]byte(enc[i:end] + "\r\n"))
+		}
+	}
+	_ = mixed.Close()
+	return buf.Bytes(), nil
+}
+
+func sendSMTP(host string, port int, user, pass, security, from string, to []string, raw []byte) error {
+	if host == "" {
+		return PermanentError{"SMTP host is not set"}
+	}
+	if port == 0 {
+		switch security {
+		case "tls":
+			port = 465
+		case "none":
+			port = 25
+		default:
+			port = 587
+		}
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	var conn net.Conn
+	var err error
+	dialer := &net.Dialer{Timeout: 20 * time.Second}
+	if security == "tls" {
+		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+	} else {
+		conn, err = dialer.Dial("tcp", addr)
+	}
+	if err != nil {
+		return err
+	}
+	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
+	cl, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	defer cl.Close()
+	if security != "tls" && security != "none" {
+		if ok, _ := cl.Extension("STARTTLS"); !ok {
+			return PermanentError{"the SMTP server doesn't offer STARTTLS; pick TLS or None"}
+		}
+		if err := cl.StartTLS(tlsCfg); err != nil {
+			return err
+		}
+	}
+	if user != "" {
+		if err := cl.Auth(smtp.PlainAuth("", user, pass, host)); err != nil {
+			return PermanentError{"SMTP login failed: " + err.Error()}
+		}
+	}
+	if err := cl.Mail(from); err != nil {
+		return err
+	}
+	for _, r := range to {
+		if err := cl.Rcpt(r); err != nil {
+			return err
+		}
+	}
+	w, err := cl.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(raw); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return cl.Quit()
+}
+
+// ---- inbound (IMAP) ----
+
+func (c *emailChannel) Poll(ctx context.Context, inbox *Inbox) error {
+	var cfg EmailConfig
+	_ = inbox.Decode(&cfg)
+	if cfg.IMAPHost == "" {
+		return nil // outbound-only inbox
+	}
+	port := cfg.IMAPPort
+	if port == 0 {
+		port = 993
+	}
+	addr := net.JoinHostPort(cfg.IMAPHost, strconv.Itoa(port))
+	var cl *client.Client
+	var err error
+	if port == 143 {
+		cl, err = client.Dial(addr)
+		if err == nil {
+			err = cl.StartTLS(&tls.Config{ServerName: cfg.IMAPHost, MinVersion: tls.VersionTLS12})
+		}
+	} else {
+		cl, err = client.DialWithDialerTLS(&net.Dialer{Timeout: 20 * time.Second}, addr, &tls.Config{ServerName: cfg.IMAPHost, MinVersion: tls.VersionTLS12})
+	}
+	if err != nil {
+		return fmt.Errorf("imap connect: %w", err)
+	}
+	cl.Timeout = 60 * time.Second
+	defer cl.Logout()
+	if err := cl.Login(cfg.IMAPUser, cfg.IMAPPassword); err != nil {
+		return fmt.Errorf("imap login: %w", err)
+	}
+	folder := cfg.IMAPFolder
+	if folder == "" {
+		folder = "INBOX"
+	}
+	if _, err := cl.Select(folder, false); err != nil {
+		return fmt.Errorf("imap select: %w", err)
+	}
+	crit := imap.NewSearchCriteria()
+	if cfg.LastUID == 0 {
+		// First run: only pick up recent unread mail, not the whole mailbox.
+		crit.WithoutFlags = []string{imap.SeenFlag}
+		crit.Since = time.Now().AddDate(0, 0, -3)
+	} else {
+		crit.Uid = new(imap.SeqSet)
+		crit.Uid.AddRange(cfg.LastUID+1, 0)
+	}
+	uids, err := cl.UidSearch(crit)
+	if err != nil {
+		return fmt.Errorf("imap search: %w", err)
+	}
+	var fresh []uint32
+	for _, u := range uids {
+		if u > cfg.LastUID {
+			fresh = append(fresh, u)
+		}
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	if len(fresh) > 50 {
+		fresh = fresh[:50] // catch up gradually
+	}
+	set := new(imap.SeqSet)
+	set.AddNum(fresh...)
+	section := &imap.BodySectionName{Peek: true}
+	msgs := make(chan *imap.Message, 10)
+	done := make(chan error, 1)
+	go func() { done <- cl.UidFetch(set, []imap.FetchItem{imap.FetchUid, section.FetchItem()}, msgs) }()
+	maxUID := cfg.LastUID
+	var processed []uint32
+	for m := range msgs {
+		if m.Uid > maxUID {
+			maxUID = m.Uid
+		}
+		body := m.GetBody(section)
+		if body == nil {
+			continue
+		}
+		if err := c.ingest(ctx, inbox, cfg, body); err != nil {
+			c.a.Log.Warn("email ingest", "inbox", inbox.Name, "uid", m.Uid, "err", err)
+		}
+		processed = append(processed, m.Uid)
+	}
+	if err := <-done; err != nil {
+		return fmt.Errorf("imap fetch: %w", err)
+	}
+	if len(processed) > 0 {
+		seen := new(imap.SeqSet)
+		seen.AddNum(processed...)
+		_ = cl.UidStore(seen, imap.FormatFlagsOp(imap.AddFlags, true), []interface{}{imap.SeenFlag}, nil)
+	}
+	c.a.updateInboxConfig(ctx, inbox, "last_uid", maxUID)
+	return nil
+}
+
+var (
+	quoteHeaderRe = regexp.MustCompile(`(?im)^(on .{4,200}wrote:|في .{4,200}كتب:|-{2,}\s*original message\s*-{2,}|from:\s.+\nsent:\s.+|_{10,})\s*$`)
+)
+
+// stripQuoted drops the quoted history customers' mail apps append.
+func stripQuoted(text string) string {
+	if loc := quoteHeaderRe.FindStringIndex(text); loc != nil && loc[0] > 0 {
+		text = text[:loc[0]]
+	}
+	var out []string
+	for _, l := range strings.Split(text, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), ">") {
+			continue
+		}
+		out = append(out, l)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func (c *emailChannel) ingest(ctx context.Context, inbox *Inbox, cfg EmailConfig, r io.Reader) error {
+	mr, err := mail.CreateReader(r)
+	if err != nil {
+		return err
+	}
+	h := mr.Header
+	// Skip bounces, vacation replies and our own messages to avoid loops.
+	if as := strings.ToLower(h.Get("Auto-Submitted")); as != "" && as != "no" {
+		return nil
+	}
+	if h.Get("X-Autoreply") != "" || h.Get("X-Autorespond") != "" || strings.EqualFold(h.Get("Precedence"), "bulk") ||
+		strings.EqualFold(h.Get("Precedence"), "auto_reply") {
+		return nil
+	}
+	froms, _ := h.AddressList("From")
+	if len(froms) == 0 {
+		return errors.New("no From")
+	}
+	from := froms[0]
+	email := strings.ToLower(from.Address)
+	if email == strings.ToLower(cfg.Address) || strings.HasPrefix(email, "mailer-daemon@") || strings.HasPrefix(email, "postmaster@") {
+		return nil
+	}
+	if rt, _ := h.AddressList("Reply-To"); len(rt) > 0 && rt[0].Address != "" {
+		// Contact forms often send from a no-reply address with Reply-To set.
+		if strings.Contains(email, "noreply") || strings.Contains(email, "no-reply") {
+			email = strings.ToLower(rt[0].Address)
+			if rt[0].Name != "" {
+				from.Name = rt[0].Name
+			}
+		}
+	}
+	subject, _ := h.Subject()
+	msgID, _ := h.MessageID()
+	inReplyTo, _ := h.MsgIDList("In-Reply-To")
+	refs, _ := h.MsgIDList("References")
+
+	var textBody, htmlBody string
+	var attachments []string
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			break
+		}
+		switch ph := p.Header.(type) {
+		case *mail.InlineHeader:
+			ct, _, _ := ph.ContentType()
+			b, _ := io.ReadAll(io.LimitReader(p.Body, 2<<20))
+			switch {
+			case ct == "text/plain" && textBody == "":
+				textBody = string(b)
+			case ct == "text/html" && htmlBody == "":
+				htmlBody = string(b)
+			case strings.HasPrefix(ct, "image/"):
+				name := "image" + extFor(ct)
+				if at, err := c.a.SaveAttachment(ctx, name, ct, bytes.NewReader(b)); err == nil {
+					attachments = append(attachments, at.ID)
+				}
+			}
+		case *mail.AttachmentHeader:
+			name, _ := ph.Filename()
+			ct, _, _ := ph.ContentType()
+			if at, err := c.a.SaveAttachment(ctx, name, ct, p.Body); err == nil {
+				attachments = append(attachments, at.ID)
+			}
+		}
+	}
+	content := textBody
+	if strings.TrimSpace(content) == "" && htmlBody != "" {
+		content = stripHTML(htmlBody)
+	}
+	content = stripQuoted(strings.ReplaceAll(content, "\r\n", "\n"))
+	meta := map[string]any{"from": email, "subject": subject}
+	if htmlBody != "" && len(htmlBody) < 400<<10 {
+		meta["html"] = sanitizeHTML(htmlBody)
+	}
+	if to, _ := h.AddressList("Cc"); len(to) > 0 {
+		var cc []string
+		for _, a := range to {
+			cc = append(cc, a.Address)
+		}
+		meta["cc"] = cc
+	}
+
+	name := from.Name
+	contact, err := c.a.ResolveContact(ctx, "email", email, ContactInput{Name: &name, Email: &email})
+	if err != nil {
+		return err
+	}
+	threadRef := ""
+	if len(refs) > 0 {
+		threadRef = refs[0]
+	}
+	replyTo := append(inReplyTo, refs...)
+	conv, _, err := c.a.ReceiveMessage(ctx, InboundMessage{
+		Inbox: inbox, Contact: contact, Content: content, Subject: subject, ExternalID: msgID,
+		ThreadRef: threadRef, ReplyTo: replyTo, Attachments: attachments, Meta: meta,
+	})
+	if err == nil && conv != nil && conv.Language == "" {
+		if l := DetectScript(content); l != "" {
+			_, _ = c.a.DB.X(ctx, `UPDATE conversations SET language = ? WHERE id = ?`, l, conv.ID)
+		}
+	}
+	return err
+}
+
+func extFor(ct string) string {
+	if exts, _ := mime.ExtensionsByType(ct); len(exts) > 0 {
+		return exts[0]
+	}
+	return ""
+}
+
+// ---- system email (portal links, agent notifications) ----
+
+type SMTPSettings struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	User     string `json:"user"`
+	Password string `json:"password"`
+	Security string `json:"security"`
+	From     string `json:"from"`
+	FromName string `json:"from_name"`
+}
+
+// SendSystemEmail uses Settings → Email delivery, or else the first email
+// inbox's SMTP account.
+func (a *App) SendSystemEmail(ctx context.Context, to, subject, htmlBody string) error {
+	var s SMTPSettings
+	a.Setting("smtp", &s)
+	if s.Host == "" {
+		inboxes, _ := a.ListInboxes(ctx)
+		for _, in := range inboxes {
+			if in.Channel == "email" && in.Enabled {
+				var cfg EmailConfig
+				_ = in.Decode(&cfg)
+				s = SMTPSettings{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Password: cfg.SMTPPassword,
+					Security: cfg.SMTPSecurity, From: cfg.Address, FromName: orDefault(cfg.FromName, a.General().Name)}
+				break
+			}
+		}
+	}
+	if s.Host == "" || s.From == "" {
+		return Invalid("Email delivery isn't set up. Add SMTP details in Settings → Email delivery.")
+	}
+	domain := s.From[strings.LastIndex(s.From, "@")+1:]
+	raw, err := a.buildMIME(orDefault(s.FromName, a.General().Name), s.From, "", to, subject, "hollr.sys."+randToken(8)+"@"+domain,
+		nil, stripHTML(htmlBody), htmlBody, nil)
+	if err != nil {
+		return err
+	}
+	return sendSMTP(s.Host, s.Port, s.User, s.Password, s.Security, s.From, []string{to}, raw)
+}
+
+func (a *App) jobEmailNotify(ctx context.Context, payload json.RawMessage) error {
+	var p struct{ To, Subject, HTML string }
+	_ = json.Unmarshal(payload, &p)
+	err := a.SendSystemEmail(ctx, p.To, p.Subject, p.HTML)
+	if _, ok := err.(ValidationError); ok {
+		return nil // not configured; nothing to retry
+	}
+	return err
+}

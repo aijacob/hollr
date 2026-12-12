@@ -1,0 +1,8 @@
+/hollr
+/data/
+/dev-data/
+*.db
+*.db-wal
+*.db-shm
+/dist/
+.DS_Store

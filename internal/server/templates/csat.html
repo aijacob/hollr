@@ -1,0 +1,25 @@
+{{define "title"}}{{.T.csat_title}}{{end}}
+{{define "hero"}}<div class="hero center"><h1>{{.T.csat_title}}</h1></div>{{end}}
+{{define "body"}}
+<div class="panel" style="padding:32px;max-width:520px;margin:0 auto">
+{{if .Info.RespondedAt}}
+<p class="center" style="font-size:40px;margin:0;color:var(--signal)">{{range seq .Info.Rating}}★{{end}}</p>
+<p class="center">{{.T.csat_thanks}}</p>
+{{else}}
+<form method="post">
+<p class="center" style="margin-top:0;color:var(--muted)">{{.T.csat_sub}} #{{.Info.Number}}{{if .Info.AgentName}}, {{.Info.AgentName}}{{end}}</p>
+<fieldset style="border:0;padding:0;margin:8px 0 20px"><legend class="center" style="width:100%;position:absolute;left:-9999px">{{.T.csat_sub}}</legend>
+<div class="stars">
+<input type="radio" name="rating" id="r5" value="5" {{if eq .Prefill 5}}checked{{end}} required><label for="r5" title="5">★</label>
+<input type="radio" name="rating" id="r4" value="4" {{if eq .Prefill 4}}checked{{end}}><label for="r4" title="4">★</label>
+<input type="radio" name="rating" id="r3" value="3" {{if eq .Prefill 3}}checked{{end}}><label for="r3" title="3">★</label>
+<input type="radio" name="rating" id="r2" value="2" {{if eq .Prefill 2}}checked{{end}}><label for="r2" title="2">★</label>
+<input type="radio" name="rating" id="r1" value="1" {{if eq .Prefill 1}}checked{{end}}><label for="r1" title="1">★</label>
+</div></fieldset>
+<label for="c" style="font-size:14px;color:var(--muted)">{{.T.csat_comment}}</label>
+<textarea id="c" name="comment" maxlength="2000"></textarea>
+<p class="center"><button class="btn primary" style="padding:12px 28px">{{.T.csat_send}}</button></p>
+</form>
+{{end}}
+</div>
+{{end}}

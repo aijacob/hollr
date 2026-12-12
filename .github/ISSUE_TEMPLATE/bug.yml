@@ -1,0 +1,42 @@
+name: Bug report
+description: Something isn't working as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Settings, then Inboxes and channels
+        2. ...
+  - type: input
+    id: version
+    attributes:
+      label: Hollr version
+      description: Run `hollr version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: db
+    attributes:
+      label: Database
+      options: [SQLite (default), Postgres]
+  - type: dropdown
+    id: channel
+    attributes:
+      label: Channel involved
+      multiple: true
+      options: [None, Website chat, Email, WhatsApp, Instagram, Messenger, Telegram, API]
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant server output. Remove tokens and customer data first.
+      render: text

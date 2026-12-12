@@ -1,0 +1,10 @@
+{{define "hero"}}<div class="hero"><h1>{{.T.help}}</h1>
+<form class="search" action="/help/{{.Locale}}/search" role="search"><input name="q" type="search" placeholder="{{.T.search}}" aria-label="{{.T.search}}" autofocus><button>{{.T.search_btn}}</button></form></div>{{end}}
+{{define "body"}}
+{{if .Collections}}<h2 class="sec">{{.T.collections}}</h2>
+<div class="cols">{{range .Collections}}<a class="col" href="/help/{{$.Locale}}/collections/{{.Slug}}">{{if .Icon}}<span class="ic" aria-hidden="true">{{.Icon}}</span>{{end}}<b>{{.Name}}</b><span>{{if .Description}}{{.Description}}{{else}}{{.Articles}} {{$.T.articles}}{{end}}</span></a>{{end}}</div>{{end}}
+{{if .Popular}}<h2 class="sec">{{.T.popular}}</h2>
+<div class="panel list">{{range .Popular}}<a href="/help/{{$.Locale}}/articles/{{.Slug}}">{{.Title}}{{if .Summary}}<small>{{.Summary}}</small>{{end}}</a>{{end}}</div>
+{{else}}{{if not .Collections}}<div class="panel" style="padding:32px;text-align:center;color:var(--muted)">{{.T.empty}}</div>{{end}}{{end}}
+<div class="cta"><div><b>{{.T.contact}}</b><br><span style="opacity:.8">{{.T.contact_body}}</span></div><a href="/portal">{{.T.portal}}</a></div>
+{{end}}

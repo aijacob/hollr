@@ -1,0 +1,13 @@
+{{define "title"}}{{.Article.Title}}{{end}}
+{{define "hero"}}<div style="height:8px"></div>{{end}}
+{{define "body"}}
+<article class="doc">
+<p class="crumbs"><a href="/help/{{.Locale}}">{{.T.home}}</a>{{if .Collection}} / <a href="/help/{{.Locale}}/collections/{{.Collection.Slug}}">{{.Collection.Name}}</a>{{end}}</p>
+<h1>{{.Article.Title}}</h1>
+<div class="meta">{{.T.updated}} {{date .Article.UpdatedAt}}{{range .Article.Translations}}<span style="margin-inline-start:12px"><a href="/help/{{.Locale}}/articles/{{.Slug}}" hreflang="{{.Locale}}">{{lang .Locale}}</a></span>{{end}}</div>
+<div class="prose">{{html .Article.HTML}}</div>
+<div class="feedback" data-article="{{.Article.ID}}" data-thanks="{{.T.thanks}}"><span>{{.T.helpful}}</span><button class="btn" data-helpful="1">{{.T.yes}}</button><button class="btn" data-helpful="0">{{.T.no}}</button></div>
+</article>
+{{if .Related}}<h2 class="sec">{{.T.related}}</h2><div class="panel list">{{range .Related}}<a href="/help/{{$.Locale}}/articles/{{.Slug}}">{{.Title}}</a>{{end}}</div>{{end}}
+<div class="cta"><div><b>{{.T.contact}}</b><br><span style="opacity:.8">{{.T.contact_body}}</span></div><a href="/portal">{{.T.portal}}</a></div>
+{{end}}

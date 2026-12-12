@@ -1,0 +1,8 @@
+{{define "title"}}{{.T.search}}{{end}}
+{{define "hero"}}<div class="hero"><h1>{{.T.help}}</h1>
+<form class="search" action="/help/{{.Locale}}/search" role="search"><input name="q" type="search" value="{{.Query}}" placeholder="{{.T.search}}" aria-label="{{.T.search}}"><button>{{.T.search_btn}}</button></form></div>{{end}}
+{{define "body"}}
+<h2 class="sec" style="margin-top:44px">{{.T.results_for}} “{{.Query}}”</h2>
+{{if .Results}}<div class="panel list">{{range .Results}}<a href="{{.URL}}">{{.Title}}<small>{{.Text}}</small></a>{{end}}</div>
+{{else}}<div class="panel" style="padding:32px;text-align:center;color:var(--muted)">{{.T.no_results}}</div>{{end}}
+{{end}}

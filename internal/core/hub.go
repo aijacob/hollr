@@ -1,0 +1,99 @@
+package core
+
+import (
+	"encoding/json"
+	"sync"
+)
+
+// Event is pushed to connected clients over WebSocket.
+type Event struct {
+	Type string `json:"type"`
+	Data any    `json:"data"`
+
+	// Routing hints, not sent to clients.
+	ConversationID string `json:"-"`
+	TeamID         string `json:"-"`
+	AssigneeID     string `json:"-"`
+	UserID         string `json:"-"` // set for events meant for one user only
+	AgentsOnly     bool   `json:"-"` // never forwarded to contact sockets (notes, internal state)
+}
+
+// Subscriber is one live connection. Agents set User; widget and portal
+// sockets set Conversations instead.
+type Subscriber struct {
+	User          *User
+	Conversations map[string]bool
+	C             chan []byte
+}
+
+type Hub struct {
+	mu   sync.RWMutex
+	subs map[*Subscriber]struct{}
+}
+
+func NewHub() *Hub { return &Hub{subs: map[*Subscriber]struct{}{}} }
+
+func (h *Hub) Add(s *Subscriber) {
+	h.mu.Lock()
+	h.subs[s] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *Hub) Remove(s *Subscriber) {
+	h.mu.Lock()
+	delete(h.subs, s)
+	h.mu.Unlock()
+}
+
+func (h *Hub) Watch(s *Subscriber, conversationID string) {
+	h.mu.Lock()
+	if s.Conversations == nil {
+		s.Conversations = map[string]bool{}
+	}
+	s.Conversations[conversationID] = true
+	h.mu.Unlock()
+}
+
+// Online returns the ids of agents with an open connection.
+func (h *Hub) Online() map[string]bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := map[string]bool{}
+	for s := range h.subs {
+		if s.User != nil {
+			out[s.User.ID] = true
+		}
+	}
+	return out
+}
+
+func (h *Hub) Publish(e Event) {
+	b, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for s := range h.subs {
+		if !h.allowed(s, e) {
+			continue
+		}
+		select {
+		case s.C <- b:
+		default: // slow consumer; drop rather than block everyone
+		}
+	}
+}
+
+func (h *Hub) allowed(s *Subscriber, e Event) bool {
+	if s.User == nil {
+		return !e.AgentsOnly && e.ConversationID != "" && s.Conversations[e.ConversationID]
+	}
+	if e.UserID != "" {
+		return s.User.ID == e.UserID
+	}
+	if e.ConversationID == "" {
+		return true
+	}
+	return s.User.CanSeeConversation(e.TeamID, e.AssigneeID)
+}

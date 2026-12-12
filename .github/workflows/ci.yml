@@ -1,0 +1,30 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: hollr
+          POSTGRES_PASSWORD: hollr
+          POSTGRES_DB: hollr
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go build -o hollr ./cmd/hollr
+      - name: Boot against Postgres
+        run: |
+          ./hollr -addr 127.0.0.1:9000 -data /tmp/h -db "postgres://hollr:hollr@127.0.0.1:5432/hollr?sslmode=disable" &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:9000/healthz && exit 0; sleep 1; done; exit 1
