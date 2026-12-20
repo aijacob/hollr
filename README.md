@@ -176,7 +176,7 @@ Open **Settings → Inboxes and channels** and pick a channel. Each form walks y
 For signed-in users, add `user: { id, name, email, hash }`, where `hash` is `HMAC-SHA256(identity_secret, id)` computed on your server. Without it, a visitor is never matched to an existing contact by email.
 
 - **Email:** IMAP and SMTP details. Gmail, Zoho, Microsoft 365 and Fastmail work with app passwords.
-- **WhatsApp:** a phone number ID and a permanent token from Meta, then paste the callback URL and verify token Hollr shows into your Meta app.
+- **WhatsApp:** a phone number ID, a permanent token and your app secret from Meta, then paste the callback URL and verify token Hollr shows into your Meta app. Hollr checks every webhook's signature with the app secret.
 - **Instagram and Messenger:** a Page access token and app secret, with the same webhook steps.
 - **Telegram:** a token from @BotFather. Use polling until you have a public HTTPS address.
 
@@ -202,7 +202,7 @@ Credentials and AI keys are encrypted at rest with AES-256-GCM. Hollr also inclu
 
 - bcrypt passwords
 - TOTP two-step verification
-- OpenID Connect single sign-on: Google, Microsoft Entra ID, Okta and Keycloak
+- OpenID Connect single sign-on: Google, Microsoft Entra ID, Okta and Keycloak (accounts match on verified emails only)
 - Role-based permissions
 - An activity log
 - CSRF checks and a strict Content Security Policy
