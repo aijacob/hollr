@@ -625,3 +625,73 @@ func isUnique(err error) bool {
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "unique") || strings.Contains(s, "duplicate key")
 }
+
+// ---- privilege boundaries ----
+
+// PermsWithin reports whether actor already holds every permission in perms.
+// Nobody can hand out (or take away) access they don't have themselves.
+func PermsWithin(actor *User, perms []string) bool {
+	if actor == nil {
+		return false
+	}
+	if actor.Can("*") {
+		return true
+	}
+	for _, p := range perms {
+		if p == "*" || !actor.Can(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) rolePerms(ctx context.Context, roleID string) ([]string, error) {
+	var raw string
+	if err := a.DB.Row(ctx, `SELECT permissions FROM roles WHERE id = ?`, roleID).Scan(&raw); err != nil {
+		return nil, Invalid("That role doesn't exist")
+	}
+	var perms []string
+	_ = json.Unmarshal([]byte(raw), &perms)
+	return perms, nil
+}
+
+// CanGrantRole checks that actor may put someone in roleID.
+func (a *App) CanGrantRole(ctx context.Context, actor *User, roleID string) error {
+	perms, err := a.rolePerms(ctx, roleID)
+	if err != nil {
+		return err
+	}
+	if !PermsWithin(actor, perms) {
+		return Invalid("You can't assign a role with more access than your own")
+	}
+	return nil
+}
+
+// CanManageUser checks that actor may edit, disable or delete target.
+func (a *App) CanManageUser(actor, target *User) error {
+	if target.ID == actor.ID {
+		return nil
+	}
+	if !PermsWithin(actor, target.Permissions) {
+		return ErrForbidden
+	}
+	return nil
+}
+
+// CanEditRole checks that actor holds every permission the role has now and
+// every permission it would get.
+func (a *App) CanEditRole(ctx context.Context, actor *User, roleID string, next []string) error {
+	if roleID != "" {
+		cur, err := a.rolePerms(ctx, roleID)
+		if err != nil {
+			return ErrNotFound
+		}
+		if !PermsWithin(actor, cur) {
+			return ErrForbidden
+		}
+	}
+	if !PermsWithin(actor, validPerms(next)) {
+		return Invalid("You can't give a role permissions you don't have yourself")
+	}
+	return nil
+}

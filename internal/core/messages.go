@@ -2,8 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"html"
 	"io"
 	"mime"
@@ -217,8 +217,12 @@ func (a *App) setMessageStatus(ctx context.Context, id, status, errText string) 
 	}
 	if m, err := a.GetMessage(ctx, id); err == nil {
 		if conv, err := a.getConv(ctx, m.ConversationID); err == nil {
+			var pub any
+			if pm := PublicMessage(m); pm != nil {
+				pub = map[string]any{"message": pm}
+			}
 			a.Hub.Publish(Event{Type: "message.updated", Data: map[string]any{"message": m}, ConversationID: conv.ID,
-				TeamID: conv.TeamID, AssigneeID: conv.AssigneeID})
+				TeamID: conv.TeamID, AssigneeID: conv.AssigneeID, Public: pub})
 		}
 	}
 }
@@ -292,7 +296,7 @@ func (a *App) SaveAttachment(ctx context.Context, filename, mimeType string, r i
 
 // OpenAttachment returns the file for a signed download link.
 func (a *App) OpenAttachment(ctx context.Context, id, token string) (*Attachment, *os.File, error) {
-	if token != a.Sign("file", id) {
+	if subtle.ConstantTimeCompare([]byte(token), []byte(a.Sign("file", id))) != 1 {
 		return nil, nil, ErrNotFound
 	}
 	var at Attachment
@@ -457,14 +461,4 @@ func textToHTML(s string) string {
 		b.WriteString("</p>")
 	}
 	return b.String()
-}
-
-func humanSize(n int64) string {
-	switch {
-	case n > 1<<20:
-		return fmt.Sprintf("%.1f MB", float64(n)/float64(1<<20))
-	case n > 1<<10:
-		return fmt.Sprintf("%d KB", n>>10)
-	}
-	return fmt.Sprintf("%d B", n)
 }

@@ -45,7 +45,7 @@ func (a *App) jobCSAT(ctx context.Context, payload json.RawMessage) error {
 	}
 	a.Enqueue(ctx, "send_message", map[string]string{"message_id": m.ID}, 0)
 	a.Hub.Publish(Event{Type: "message.created", Data: map[string]any{"conversation": conv, "message": m}, ConversationID: conv.ID,
-		TeamID: conv.TeamID, AssigneeID: conv.AssigneeID})
+		TeamID: conv.TeamID, AssigneeID: conv.AssigneeID, Public: publicEvent(conv, m)})
 	return nil
 }
 

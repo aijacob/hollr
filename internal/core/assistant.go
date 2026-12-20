@@ -299,7 +299,8 @@ func (a *App) jobAIReply(ctx context.Context, payload json.RawMessage) error {
 	if s.MaxTurns > 0 && botTurns >= s.MaxTurns {
 		return a.handoff(ctx, conv, "Reached the AI reply limit for one conversation")
 	}
-	a.Hub.Publish(Event{Type: "typing", Data: map[string]any{"conversation_id": conv.ID, "who": s.AssistantName, "typing": true}, ConversationID: conv.ID})
+	typing := map[string]any{"conversation_id": conv.ID, "who": s.AssistantName, "typing": true}
+	a.Hub.Publish(Event{Type: "typing", Data: typing, ConversationID: conv.ID, TeamID: conv.TeamID, AssigneeID: conv.AssigneeID, Public: typing})
 
 	contact, _ := a.GetContact(ctx, conv.Contact.ID)
 	locale := conv.Language

@@ -101,6 +101,9 @@ func (a *App) fetchToAttachment(ctx context.Context, url, filename, mimeType str
 }
 
 func verifyHMAC(secret string, body []byte, sigHex string) bool {
+	if secret == "" {
+		return false // an empty key is public knowledge
+	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
 	expected := hex.EncodeToString(mac.Sum(nil))
@@ -179,22 +182,6 @@ func (a *App) WidgetConfigFor(ctx context.Context, inbox *Inbox) WidgetConfig {
 	}
 }
 
-// WidgetOriginAllowed checks the embedding site against the inbox allow-list.
-func (a *App) WidgetOriginAllowed(inbox *Inbox, origin string) bool {
-	var cfg LiveChatConfig
-	_ = inbox.Decode(&cfg)
-	if len(cfg.AllowedOrigins) == 0 || origin == "" {
-		return true
-	}
-	for _, o := range cfg.AllowedOrigins {
-		o = strings.TrimRight(strings.TrimSpace(o), "/")
-		if strings.EqualFold(o, origin) || (strings.HasPrefix(o, "*.") && strings.HasSuffix(strings.ToLower(origin), strings.ToLower(o[1:]))) {
-			return true
-		}
-	}
-	return false
-}
-
 type WidgetIdentify struct {
 	Token    string `json:"token"`
 	Name     string `json:"name"`
@@ -237,6 +224,11 @@ func (a *App) StartWidgetSession(ctx context.Context, inbox *Inbox, in WidgetIde
 		hint.Language = &in.Language
 	}
 
+	// The contact this browser's visitor token currently points at, if any.
+	var tokenContact string
+	_ = a.DB.Row(ctx, `SELECT contact_id FROM contact_identities WHERE channel = 'livechat' AND external_id = ?`, visitorID).Scan(&tokenContact)
+	newVisitor := func() { visitorID, tokenContact = "v_"+randToken(12), "" }
+
 	var contact *Contact
 	var err error
 	if in.UserID != "" && cfg.IdentitySecret != "" {
@@ -247,14 +239,27 @@ func (a *App) StartWidgetSession(ctx context.Context, inbox *Inbox, in WidgetIde
 		}
 		contact, err = a.ResolveContact(ctx, "livechat_user", in.UserID, hint)
 		if err == nil {
-			_, _ = a.DB.X(ctx, `INSERT INTO contact_identities (id, contact_id, channel, external_id, created_at) VALUES (?, ?, 'livechat', ?, ?)
-				ON CONFLICT (channel, external_id) DO NOTHING`, randToken(13), contact.ID, visitorID, time.Now().UnixMilli())
+			if tokenContact != "" && tokenContact != contact.ID {
+				// The token belongs to someone else (an earlier anonymous
+				// session, or another user on a shared browser): start a
+				// fresh token for this user instead of reusing it.
+				newVisitor()
+			}
+			if tokenContact == "" {
+				_, err = a.DB.X(ctx, `INSERT INTO contact_identities (id, contact_id, channel, external_id, created_at) VALUES (?, ?, 'livechat', ?, ?)`,
+					randToken(13), contact.ID, visitorID, time.Now().UnixMilli())
+			}
 		}
 	} else {
 		// Unverified visitors never auto-link by email: anyone can type any
 		// address, so matching on it would leak someone else's history.
-		var cid string
-		_ = a.DB.Row(ctx, `SELECT contact_id FROM contact_identities WHERE channel = 'livechat' AND external_id = ?`, visitorID).Scan(&cid)
+		cid := tokenContact
+		if cid != "" && a.contactIsVerified(ctx, cid) {
+			// This token belonged to a signed-in user who has since signed
+			// out of the site; the next person on this browser starts fresh.
+			newVisitor()
+			cid = ""
+		}
 		if cid != "" {
 			contact, err = a.GetContact(ctx, cid)
 			if err == nil && (hint.Name != nil || hint.Email != nil || hint.Phone != nil) {
@@ -284,6 +289,14 @@ func (a *App) StartWidgetSession(ctx context.Context, inbox *Inbox, in WidgetIde
 	var convID string
 	_ = a.DB.Row(ctx, `SELECT id FROM conversations WHERE inbox_id = ? AND contact_id = ? ORDER BY last_message_at DESC LIMIT 1`, inbox.ID, contact.ID).Scan(&convID)
 	return &WidgetSession{Token: a.VisitorToken(visitorID), Contact: contact, ConversationID: convID, Inbox: a.WidgetConfigFor(ctx, inbox)}, nil
+}
+
+// contactIsVerified reports whether a contact came from a site-verified
+// widget identity.
+func (a *App) contactIsVerified(ctx context.Context, contactID string) bool {
+	var n int
+	_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM contact_identities WHERE contact_id = ? AND channel = 'livechat_user'`, contactID).Scan(&n)
+	return n > 0
 }
 
 // WidgetContact resolves a token to its contact.
@@ -360,8 +373,8 @@ func (c *apiChannel) Webhook(ctx context.Context, inbox *Inbox, w http.ResponseW
 	var cfg APIChannelConfig
 	_ = inbox.Decode(&cfg)
 	body := readBody(r)
-	if !verifyHMAC(cfg.Secret, body, r.Header.Get("X-Hollr-Signature")) &&
-		subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Hollr-Secret")), []byte(cfg.Secret)) != 1 {
+	if cfg.Secret == "" || (!verifyHMAC(cfg.Secret, body, r.Header.Get("X-Hollr-Signature")) &&
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Hollr-Secret")), []byte(cfg.Secret)) != 1) {
 		http.Error(w, "bad signature", http.StatusUnauthorized)
 		return
 	}

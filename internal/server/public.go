@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -50,10 +51,25 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 	if inline && r.URL.Query().Get("download") == "" {
 		disp = "inline"
 	}
-	w.Header().Set("Content-Disposition", disp+`; filename="`+strings.ReplaceAll(at.Filename, `"`, "")+`"`)
+	w.Header().Set("Content-Disposition", contentDisposition(disp, at.Filename))
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox")
 	w.Header().Set("Cache-Control", "private, max-age=86400")
 	http.ServeContent(w, r, at.Filename, time.Time{}, f)
+}
+
+// contentDisposition encodes the filename per RFC 6266 so non-ASCII names
+// (Arabic, Hindi, emoji) download intact, with a plain ASCII fallback.
+func contentDisposition(disp, name string) string {
+	ascii := strings.Map(func(r rune) rune {
+		if r < 0x20 || r > 0x7e || r == '"' || r == '\\' {
+			return '_'
+		}
+		return r
+	}, name)
+	if ascii == name {
+		return disp + `; filename="` + name + `"`
+	}
+	return disp + `; filename="` + ascii + `"; filename*=UTF-8''` + url.PathEscape(name)
 }
 
 func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
@@ -83,9 +99,15 @@ func (s *Server) widgetFrame(w http.ResponseWriter, r *http.Request) {
 	}
 	var cfg core.LiveChatConfig
 	_ = inbox.Decode(&cfg)
-	if len(cfg.AllowedOrigins) > 0 {
+	var origins []string
+	for _, o := range cfg.AllowedOrigins {
+		if core.ValidOrigin(o) {
+			origins = append(origins, strings.TrimRight(strings.TrimSpace(o), "/"))
+		}
+	}
+	if len(origins) > 0 {
 		// Browsers enforce this: only listed sites can embed the chat.
-		anc := strings.Join(cfg.AllowedOrigins, " ")
+		anc := strings.Join(origins, " ")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; "+
 			"connect-src 'self' ws: wss:; frame-ancestors "+anc+"; base-uri 'none'; form-action 'self'")
 	}
@@ -173,24 +195,16 @@ func (s *Server) widgetMessages(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"conversation": map[string]any{"id": conv.ID, "status": conv.Status, "language": conv.Language,
-		"assignee_name": conv.AssigneeName, "ai_active": conv.AIActive}, "messages": publicMessages(msgs)})
+	writeJSON(w, 200, map[string]any{"conversation": core.PublicConversation(conv), "messages": publicMessages(msgs)})
 }
 
 // publicMessages strips internal fields before messages reach customers.
 func publicMessages(msgs []*core.Message) []map[string]any {
 	out := []map[string]any{}
 	for _, m := range msgs {
-		name := m.SenderName
-		if m.SenderType == "system" {
-			name = ""
+		if pm := core.PublicMessage(m); pm != nil {
+			out = append(out, pm)
 		}
-		item := map[string]any{"id": m.ID, "kind": m.Kind, "sender_type": m.SenderType, "sender_name": name, "sender_avatar": m.SenderAvatar,
-			"content": m.Content, "content_type": m.ContentType, "attachments": m.Attachments, "created_at": m.CreatedAt, "status": m.Status}
-		if tok, ok := m.Meta["csat_token"]; ok {
-			item["csat_token"] = tok
-		}
-		out = append(out, item)
 	}
 	return out
 }
@@ -497,7 +511,11 @@ func (s *Server) portalConversations(w http.ResponseWriter, r *http.Request, c *
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 200, list)
+	out := make([]map[string]any, 0, len(list))
+	for _, conv := range list {
+		out = append(out, core.PublicConversation(conv))
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) portalConversation(w http.ResponseWriter, r *http.Request, c *core.Contact) {
@@ -506,7 +524,7 @@ func (s *Server) portalConversation(w http.ResponseWriter, r *http.Request, c *c
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"conversation": conv, "messages": publicMessages(msgs)})
+	writeJSON(w, 200, map[string]any{"conversation": core.PublicConversation(conv), "messages": publicMessages(msgs)})
 }
 
 func (s *Server) portalReply(w http.ResponseWriter, r *http.Request, c *core.Contact) {

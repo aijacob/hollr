@@ -15,7 +15,12 @@ type Event struct {
 	TeamID         string `json:"-"`
 	AssigneeID     string `json:"-"`
 	UserID         string `json:"-"` // set for events meant for one user only
+	Perm           string `json:"-"` // agents need this permission to receive it
 	AgentsOnly     bool   `json:"-"` // never forwarded to contact sockets (notes, internal state)
+
+	// Public is the only payload customer sockets (widget, portal) ever get.
+	// Events without one stay with agents.
+	Public any `json:"-"`
 }
 
 // Subscriber is one live connection. Agents set User; widget and portal
@@ -72,14 +77,22 @@ func (h *Hub) Publish(e Event) {
 	if err != nil {
 		return
 	}
+	var pub []byte
+	if e.Public != nil && !e.AgentsOnly {
+		pub, _ = json.Marshal(Event{Type: e.Type, Data: e.Public})
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for s := range h.subs {
 		if !h.allowed(s, e) {
 			continue
 		}
+		out := b
+		if s.User == nil {
+			out = pub
+		}
 		select {
-		case s.C <- b:
+		case s.C <- out:
 		default: // slow consumer; drop rather than block everyone
 		}
 	}
@@ -87,10 +100,13 @@ func (h *Hub) Publish(e Event) {
 
 func (h *Hub) allowed(s *Subscriber, e Event) bool {
 	if s.User == nil {
-		return !e.AgentsOnly && e.ConversationID != "" && s.Conversations[e.ConversationID]
+		return !e.AgentsOnly && e.Public != nil && e.ConversationID != "" && s.Conversations[e.ConversationID]
 	}
 	if e.UserID != "" {
 		return s.User.ID == e.UserID
+	}
+	if e.Perm != "" && !s.User.Can(e.Perm) {
+		return false
 	}
 	if e.ConversationID == "" {
 		return true

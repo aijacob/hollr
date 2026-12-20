@@ -1,6 +1,8 @@
 // Arabic interface strings, keyed by the English text. Missing keys fall
 // back to English, so partial coverage never breaks the UI.
 export const AR = {
+  "Trust email addresses this provider hasn't verified": "الوثوق بعناوين البريد التي لم يتحقق منها هذا المزوّد",
+  "Leave this off unless the provider is your own single-tenant directory, such as your company's Microsoft Entra ID tenant. Otherwise anyone who can set an email address there could sign in as that agent.": "اترك هذا الخيار مغلقاً ما لم يكن المزوّد دليلاً خاصاً بمؤسستك وحدها، مثل مستأجر Microsoft Entra ID الخاص بشركتك. وإلا فبإمكان أي شخص يستطيع تعيين عنوان بريد هناك أن يسجّل الدخول باسم ذلك الموظف.",
   "0 turns it off. Only affects conversations waiting on the customer.": "صفر يعني إيقاف الخيار. يشمل فقط المحادثات التي تنتظر رد العميل.",
   "2FA": "التحقق بخطوتين", "90% within {d}": "90% خلال {d}",
   "A conversation changes": "تتغير محادثة", "A conversation starts": "تبدأ محادثة", "A customer sends a message": "يرسل عميل رسالة",

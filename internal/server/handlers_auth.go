@@ -147,15 +147,19 @@ func (s *Server) updateMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := userFrom(r)
+	// Confirm the current password before saving anything, so a failed
+	// password change leaves the profile untouched too.
+	if in.Password != "" {
+		if err := s.app.CheckPassword(r.Context(), u, in.CurrentPassword); err != nil {
+			s.fail(w, r, core.Invalid("Your current password is incorrect"))
+			return
+		}
+	}
 	if err := s.app.UpdateProfile(r.Context(), u, in.Name, in.Locale, in.Avatar); err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	if in.Password != "" {
-		if _, err := s.app.Login(r.Context(), u.Email, in.CurrentPassword, clientIP(r), r.UserAgent()); err != nil {
-			s.fail(w, r, core.Invalid("Your current password is incorrect"))
-			return
-		}
 		if _, err := s.app.UpdateUser(r.Context(), actor(r), u.ID, core.UserInput{Password: in.Password, MaxOpen: -1}); err != nil {
 			s.fail(w, r, err)
 			return
@@ -211,11 +215,9 @@ func (s *Server) totpDisableMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := userFrom(r)
-	if res, err := s.app.Login(r.Context(), u.Email, in.Password, clientIP(r), r.UserAgent()); err != nil {
-		s.fail(w, r, core.Invalid("Your password is incorrect"))
+	if err := s.app.CheckPassword(r.Context(), u, in.Password); err != nil {
+		s.fail(w, r, err)
 		return
-	} else {
-		s.app.Logout(r.Context(), res.Token) // the check created a throwaway session
 	}
 	if err := s.app.TOTPDisable(r.Context(), actor(r), u.ID); err != nil {
 		s.fail(w, r, err)

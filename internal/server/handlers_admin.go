@@ -27,6 +27,10 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if err := s.app.CanGrantRole(r.Context(), userFrom(r), orDefault(in.RoleID, "agent")); err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	u, err := s.app.CreateUser(r.Context(), actor(r), in)
 	if err != nil {
 		s.fail(w, r, err)
@@ -41,6 +45,16 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if err := s.guardUser(r, r.PathValue("id")); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if in.RoleID != "" {
+		if err := s.app.CanGrantRole(r.Context(), userFrom(r), in.RoleID); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
 	u, err := s.app.UpdateUser(r.Context(), actor(r), r.PathValue("id"), in)
 	if err != nil {
 		s.fail(w, r, err)
@@ -54,6 +68,10 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, core.Invalid("You can't delete your own account"))
 		return
 	}
+	if err := s.guardUser(r, r.PathValue("id")); err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	if err := s.app.DeleteUser(r.Context(), actor(r), r.PathValue("id")); err != nil {
 		s.fail(w, r, err)
 		return
@@ -62,11 +80,24 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) disableUser2FA(w http.ResponseWriter, r *http.Request) {
+	if err := s.guardUser(r, r.PathValue("id")); err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	if err := s.app.TOTPDisable(r.Context(), actor(r), r.PathValue("id")); err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// guardUser stops agents managing someone with more access than they have.
+func (s *Server) guardUser(r *http.Request, id string) error {
+	target, err := s.app.GetUser(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	return s.app.CanManageUser(userFrom(r), target)
 }
 
 func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
@@ -117,6 +148,10 @@ func (s *Server) saveRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role.ID = r.PathValue("id")
+	if err := s.app.CanEditRole(r.Context(), userFrom(r), role.ID, role.Permissions); err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	out, err := s.app.SaveRole(r.Context(), actor(r), role)
 	if err != nil {
 		s.fail(w, r, err)
@@ -126,6 +161,10 @@ func (s *Server) saveRole(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteRole(w http.ResponseWriter, r *http.Request) {
+	if err := s.app.CanEditRole(r.Context(), userFrom(r), r.PathValue("id"), nil); err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	if err := s.app.DeleteRole(r.Context(), actor(r), r.PathValue("id")); err != nil {
 		s.fail(w, r, err)
 		return

@@ -177,7 +177,7 @@ function renderForm() {
       e.preventDefault(); err.textContent = "";
       try {
         const s = await api("/session", { method: "POST", body: { token, name: name.value, email: email.value, language: locale } });
-        state.contact = s.contact; state.view = "chat"; render();
+        await adoptSession(s); state.view = "chat"; render();
       } catch (x) { err.textContent = x.message; }
     } },
     !state.cfg.online ? h("p", { class: "notice", style: "text-align:start;padding:0" }, state.cfg.offline_message || t("offline_notice")) : null,
@@ -317,12 +317,25 @@ async function retry(m) {
   const ta = composeEl.querySelector("textarea"); ta.value = m.content; send(ta);
 }
 
+// The server may hand back a different token (for example when a signed-in
+// user replaces an anonymous visitor); switch to it and reload that history.
+async function adoptSession(s) {
+  state.contact = s.contact;
+  if (s.token === token) return;
+  token = s.token; post({ type: "token", data: { token } });
+  state.convId = s.conversation_id; state.messages = [];
+  if (state.convId) await loadMessages();
+  if (ws) { ws.onclose = null; ws.close(); }
+  connect();
+  render();
+}
+
 window.addEventListener("message", async (e) => {
-  if (!e.data || !e.data.hollr) return;
+  if (e.source !== window.parent || !e.data || !e.data.hollr) return;
   if (e.data.hollr === "opened" && state.view === "chat") composeEl?.querySelector("textarea")?.focus();
   if (e.data.hollr === "identify" && e.data.user) {
     user = e.data.user;
-    try { const s = await api("/session", { method: "POST", body: { token, user_id: user.id, user_hash: user.hash, name: user.name, email: user.email } }); state.contact = s.contact; } catch {}
+    try { await adoptSession(await api("/session", { method: "POST", body: { token, user_id: user.id, user_hash: user.hash, name: user.name, email: user.email } })); } catch {}
   }
 });
 

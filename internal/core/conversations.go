@@ -734,8 +734,14 @@ func (a *App) UpdateConversation(ctx context.Context, u *User, actor Actor, id s
 	}
 	if up.AssigneeID != nil && *up.AssigneeID != conv.AssigneeID {
 		target := *up.AssigneeID
-		if u != nil && !u.Can("conversations:assign") && target != u.ID && target != "" {
-			return nil, ErrForbidden
+		// Without the assign permission an agent may only claim an unassigned
+		// conversation or hand back their own, never take or drop a colleague's.
+		if u != nil && !u.Can("conversations:assign") {
+			claim := target == u.ID && conv.AssigneeID == ""
+			release := target == "" && conv.AssigneeID == u.ID
+			if !claim && !release {
+				return nil, ErrForbidden
+			}
 		}
 		if target == "" {
 			set("assignee_id", nil)
@@ -904,8 +910,8 @@ func (a *App) emit(ctx context.Context, event string, conv *Conversation, msg *M
 	if changes != nil {
 		data["changes"] = changes
 	}
-	agentsOnly := msg == nil || msg.Kind == "note" || msg.Kind == "activity"
-	a.Hub.Publish(Event{Type: event, Data: data, ConversationID: conv.ID, TeamID: conv.TeamID, AssigneeID: conv.AssigneeID, AgentsOnly: agentsOnly})
+	a.Hub.Publish(Event{Type: event, Data: data, ConversationID: conv.ID, TeamID: conv.TeamID, AssigneeID: conv.AssigneeID,
+		Public: publicEvent(conv, msg)})
 
 	depth, _ := ctx.Value(automationDepthKey).(int)
 	if depth < 3 {
