@@ -178,8 +178,14 @@ body.offline .offline-bar{display:block}
 .thread-head{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--line);min-height:62px}
 .thread-head .back{display:none}
 .th-title{flex:1;min-width:0}
-.th-title h2{font-size:16px;font-weight:750;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.th-title .num{color:var(--muted);font-weight:500;margin-inline-start:8px;font-size:14px}
+.th-title h2{font-size:16px;font-weight:750;display:flex;align-items:baseline;min-width:0;white-space:nowrap}
+.th-title h2 bdi{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.th-title h2 .num{flex:none}
+.th-title .num{color:var(--muted);font-weight:500;margin-inline-start:8px;font-size:14px;unicode-bidi:isolate;direction:ltr}
+/* Customer names and previews can be Arabic inside an English UI (or the
+   reverse); isolating them keeps "#1006" and punctuation in place. */
+bdi,.row-name,.row-preview{unicode-bidi:isolate}
+.row-name[dir=auto],.row-preview[dir=auto]{text-align:match-parent}
 .th-sub{margin:2px 0 0;display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12.5px;overflow:hidden;white-space:nowrap}
 .th-sub .subj{overflow:hidden;text-overflow:ellipsis}
 .th-sub .subj::before{content:"/";margin-inline-end:6px;opacity:.6}

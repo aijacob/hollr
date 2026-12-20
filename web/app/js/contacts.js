@@ -67,7 +67,7 @@ async function profile(root, id) {
           c.identities?.length ? h("div.field", h("label", t("Channels")), h("div.tag-list", c.identities.map((i) => h("span.chip.plain", { title: i.external_id }, channelIcon(i.channel.split(":")[0].replace("livechat_user", "livechat"), 12), i.channel, " ", h("small", { dir: "ltr" }, i.external_id.slice(0, 24)))))) : null),
         h("section.card", h("h2", t("Conversations")),
           convs.length ? h("div.hist-list", convs.map((x) => h("a.hist", { href: "/c/" + x.number, "data-link": true }, channelIcon(x.channel, 14),
-            h("span", h("b", "#" + x.number + " "), x.subject || x.last_preview), h("span.status-pill." + x.status, x.status), h("small", ago(x.last_message_at))))) :
+            h("span", h("b.num", "#" + x.number), " ", h("bdi", { dir: "auto" }, x.subject || x.last_preview)), h("span.status-pill." + x.status, x.status), h("small", ago(x.last_message_at))))) :
             h("p.muted", t("No conversations yet."))))));
   };
   draw();

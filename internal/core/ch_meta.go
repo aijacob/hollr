@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,7 +28,7 @@ func metaVerify(w http.ResponseWriter, r *http.Request, verifyToken string) bool
 		return false
 	}
 	q := r.URL.Query()
-	if q.Get("hub.mode") == "subscribe" && verifyToken != "" && q.Get("hub.verify_token") == verifyToken {
+	if q.Get("hub.mode") == "subscribe" && verifyToken != "" && subtle.ConstantTimeCompare([]byte(q.Get("hub.verify_token")), []byte(verifyToken)) == 1 {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte(q.Get("hub.challenge")))
 	} else {
@@ -116,9 +117,12 @@ func (a *App) graphDo(req *http.Request, out any) error {
 	return nil
 }
 
+// checkMetaSignature verifies X-Hub-Signature-256. Without an app secret
+// there is nothing to verify against, so the webhook is refused rather than
+// trusting whoever knows the URL.
 func checkMetaSignature(r *http.Request, body []byte, appSecret string) bool {
 	if appSecret == "" {
-		return true // signature check is opt-in until the app secret is entered
+		return false
 	}
 	return verifyHMAC(appSecret, body, r.Header.Get("X-Hub-Signature-256"))
 }

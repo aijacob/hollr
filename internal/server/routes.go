@@ -137,7 +137,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/widget/{inbox}/session", s.limited(s.widgetSession))
 	m.HandleFunc("GET /api/widget/{inbox}/messages", s.widgetMessages)
 	m.HandleFunc("POST /api/widget/{inbox}/messages", s.limited(s.widgetSend))
-	m.HandleFunc("POST /api/widget/{inbox}/uploads", s.limited(s.widgetUpload))
+	m.HandleFunc("POST /api/widget/{inbox}/uploads", s.limited(s.uploadLimited(s.widgetUpload)))
 	m.HandleFunc("GET /api/widget/{inbox}/articles", s.widgetArticles)
 	m.HandleFunc("POST /api/widget/{inbox}/csat", s.limited(s.widgetCSAT))
 	m.HandleFunc("GET /api/widget/{inbox}/ws", s.widgetWS)
@@ -151,7 +151,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/portal/conversations", s.portalAuth(s.portalCreate))
 	m.HandleFunc("GET /api/portal/conversations/{id}", s.portalAuth(s.portalConversation))
 	m.HandleFunc("POST /api/portal/conversations/{id}/messages", s.portalAuth(s.portalReply))
-	m.HandleFunc("POST /api/portal/uploads", s.portalAuth(s.portalUpload))
+	m.HandleFunc("POST /api/portal/uploads", s.uploadLimited(s.portalAuth(s.portalUpload)))
 }
 
 func cacheFor(h http.Handler, seconds int) http.Handler {
@@ -167,16 +167,4 @@ func cacheFor(h http.Handler, seconds int) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
 }

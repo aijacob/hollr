@@ -17,7 +17,9 @@ type wsIn struct {
 	Text           string `json:"text"`
 }
 
-func (s *Server) pump(ctx context.Context, c *websocket.Conn, sub *core.Subscriber, onMsg func(wsIn)) {
+// pump relays hub events to the socket. alive, if set, is checked on every
+// keep-alive ping; when it reports false the socket is closed.
+func (s *Server) pump(ctx context.Context, c *websocket.Conn, sub *core.Subscriber, alive func() bool, onMsg func(wsIn)) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -47,6 +49,10 @@ func (s *Server) pump(ctx context.Context, c *websocket.Conn, sub *core.Subscrib
 				return
 			}
 		case <-ping.C:
+			if alive != nil && !alive() {
+				_ = c.Close(websocket.StatusPolicyViolation, "signed out")
+				return
+			}
 			pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
 			err := c.Ping(pctx)
 			pcancel()
@@ -72,7 +78,10 @@ func (s *Server) agentWS(w http.ResponseWriter, r *http.Request) {
 	defer s.app.Hub.Publish(core.Event{Type: "agent.presence", Data: map[string]any{"id": u.ID, "online": false}})
 
 	ctx := context.WithoutCancel(r.Context())
-	s.pump(r.Context(), c, sub, func(m wsIn) {
+	// A disabled agent, a revoked key or a signed-out session loses the live
+	// feed within one ping instead of keeping it until the tab closes.
+	alive := func() bool { return s.stillAuthorized(ctx, r, u.ID) }
+	s.pump(r.Context(), c, sub, alive, func(m wsIn) {
 		if m.ConversationID == "" {
 			return
 		}
@@ -84,7 +93,8 @@ func (s *Server) agentWS(w http.ResponseWriter, r *http.Request) {
 		case "typing":
 			// Seen by the customer (widget) and by colleagues (collision warning).
 			s.app.Hub.Publish(core.Event{Type: "typing", Data: map[string]any{"conversation_id": conv.ID, "who": u.Name, "user_id": u.ID,
-				"typing": m.Typing}, ConversationID: conv.ID, TeamID: conv.TeamID, AssigneeID: conv.AssigneeID})
+				"typing": m.Typing}, ConversationID: conv.ID, TeamID: conv.TeamID, AssigneeID: conv.AssigneeID,
+				Public: map[string]any{"conversation_id": conv.ID, "who": u.Name, "typing": m.Typing}})
 		case "viewing":
 			s.app.Hub.Publish(core.Event{Type: "viewing", Data: map[string]any{"conversation_id": conv.ID, "user_id": u.ID, "name": u.Name},
 				ConversationID: conv.ID, TeamID: conv.TeamID, AssigneeID: conv.AssigneeID, AgentsOnly: true})
@@ -103,12 +113,9 @@ func (s *Server) widgetWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	origin := r.Header.Get("Origin")
-	if !s.app.WidgetOriginAllowed(inbox, origin) {
-		http.Error(w, "origin not allowed", http.StatusForbidden)
-		return
-	}
-	// The widget frame is served from our own origin, so same-origin applies.
+	// The socket is opened by the widget frame, which is served from our own
+	// origin (embedding is limited by the frame's frame-ancestors policy), so
+	// Accept's same-origin check is the right one here.
 	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -129,7 +136,7 @@ func (s *Server) widgetWS(w http.ResponseWriter, r *http.Request) {
 	s.app.Hub.Add(sub)
 	defer s.app.Hub.Remove(sub)
 	ctx := context.WithoutCancel(r.Context())
-	s.pump(r.Context(), c, sub, func(m wsIn) {
+	s.pump(r.Context(), c, sub, nil, func(m wsIn) {
 		var owner string
 		if s.app.DB.Row(ctx, `SELECT contact_id FROM conversations WHERE id = ? AND inbox_id = ?`, m.ConversationID, inbox.ID).Scan(&owner) != nil || owner != contact.ID {
 			return

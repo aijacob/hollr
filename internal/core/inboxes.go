@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 
 	"github.com/aijacob/hollr/internal/db"
@@ -275,6 +276,30 @@ func (a *App) DeleteInbox(ctx context.Context, actor Actor, id string) error {
 	return nil
 }
 
+var originRe = regexp.MustCompile(`^(https?://)?(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?$`)
+
+// ValidOrigin accepts https://example.com, https://*.example.com and
+// *.example.com. Anything else could smuggle directives into the widget's
+// Content-Security-Policy header.
+func ValidOrigin(o string) bool {
+	return originRe.MatchString(strings.ToLower(strings.TrimRight(strings.TrimSpace(o), "/")))
+}
+
+func strSlice(v any) []string {
+	var out []string
+	switch x := v.(type) {
+	case []string:
+		out = x
+	case []any:
+		for _, e := range x {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
 func validateChannelConfig(channel string, c map[string]any) error {
 	str := func(k string) string { s, _ := c[k].(string); return strings.TrimSpace(s) }
 	switch channel {
@@ -296,6 +321,19 @@ func validateChannelConfig(channel string, c map[string]any) error {
 	case "instagram":
 		if str("instagram_id") == "" || str("page_access_token") == "" {
 			return Invalid("Instagram needs the Instagram account ID and the linked page access token")
+		}
+	case "livechat":
+		for _, o := range strSlice(c["allowed_origins"]) {
+			if !ValidOrigin(o) {
+				return Invalid("%q isn't a valid site address. Use the form https://example.com", o)
+			}
+		}
+	}
+	switch channel {
+	case "whatsapp", "messenger", "instagram":
+		// Hollr only accepts webhooks it can verify came from Meta.
+		if str("app_secret") == "" {
+			return Invalid("Add your Meta app secret (App settings → Basic) so Hollr can verify that messages really come from Meta")
 		}
 	case "telegram":
 		if !strings.Contains(str("bot_token"), ":") {

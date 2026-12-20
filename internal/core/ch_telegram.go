@@ -116,7 +116,7 @@ func (c *telegramChannel) Setup(ctx context.Context, inbox *Inbox) error {
 func (c *telegramChannel) Webhook(ctx context.Context, inbox *Inbox, w http.ResponseWriter, r *http.Request) {
 	var cfg TelegramConfig
 	_ = inbox.Decode(&cfg)
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Telegram-Bot-Api-Secret-Token")), []byte(cfg.WebhookSecret)) != 1 {
+	if cfg.WebhookSecret == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Telegram-Bot-Api-Secret-Token")), []byte(cfg.WebhookSecret)) != 1 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}

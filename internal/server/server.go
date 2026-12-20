@@ -56,16 +56,33 @@ func userFrom(r *http.Request) *core.User {
 func clientIP(r *http.Request) string {
 	// Only trust proxy headers from a loopback/private hop.
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	ip := net.ParseIP(host)
-	if ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
-		if xf := r.Header.Get("X-Forwarded-For"); xf != "" {
-			return strings.TrimSpace(strings.Split(xf, ",")[0])
-		}
-		if xr := r.Header.Get("X-Real-IP"); xr != "" {
-			return xr
+	if !internalIP(host) {
+		return host
+	}
+	// Proxies append the address they saw, so the client controls the left
+	// end of X-Forwarded-For. Walk from the right past our own proxies and
+	// take the first outside address.
+	if xf := r.Header.Values("X-Forwarded-For"); len(xf) > 0 {
+		hops := strings.Split(strings.Join(xf, ","), ",")
+		for i := len(hops) - 1; i >= 0; i-- {
+			hop := strings.TrimSpace(hops[i])
+			if net.ParseIP(hop) == nil {
+				break
+			}
+			if !internalIP(hop) || i == 0 {
+				return hop
+			}
 		}
 	}
+	if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xr) != nil {
+		return xr
+	}
 	return host
+}
+
+func internalIP(s string) bool {
+	ip := net.ParseIP(s)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
 }
 
 func actor(r *http.Request) core.Actor {
@@ -216,18 +233,19 @@ func (s *Server) auth(perm string, h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// anyPerm accepts users holding at least one of perms.
-func (s *Server) anyPerm(perms []string, h http.HandlerFunc) http.HandlerFunc {
-	return s.auth("", func(w http.ResponseWriter, r *http.Request) {
-		u := userFrom(r)
-		for _, p := range perms {
-			if u.Can(p) {
-				h(w, r)
-				return
-			}
-		}
-		s.fail(w, r, core.ErrForbidden)
-	})
+// stillAuthorized re-checks the credentials a long-lived request (a
+// WebSocket) arrived with.
+func (s *Server) stillAuthorized(ctx context.Context, r *http.Request, userID string) bool {
+	var u *core.User
+	var err error
+	if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		u, err = s.app.APIKeyUser(ctx, strings.TrimSpace(bearer))
+	} else if c, cerr := r.Cookie(sessionCookie); cerr == nil {
+		u, _, err = s.app.SessionUser(ctx, c.Value, false)
+	} else {
+		return false
+	}
+	return err == nil && u.ID == userID
 }
 
 // ---- public rate limiting ----
@@ -270,6 +288,20 @@ func (l *rateLimiter) allow(key string) bool {
 }
 
 var publicLimiter = newRateLimiter(60, 20)
+
+// Customer uploads can be up to 25 MB each, so they get a much tighter
+// budget than other public calls: 5 at once, then 20 an hour per address.
+var uploadLimiter = newRateLimiter(20.0/60, 5)
+
+func (s *Server) uploadLimited(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !uploadLimiter.allow(clientIP(r)) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "That's a lot of uploads. Try again in a few minutes."})
+			return
+		}
+		h(w, r)
+	}
+}
 
 func (s *Server) limited(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

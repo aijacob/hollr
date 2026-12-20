@@ -305,6 +305,8 @@ CREATE TABLE portal_tokens (
 	created_at BIGINT NOT NULL
 );
 `,
+	// 2: remember the last accepted TOTP step so a code can't be replayed.
+	`ALTER TABLE users ADD COLUMN totp_last_step BIGINT NOT NULL DEFAULT 0;`,
 }
 
 // Migrate applies any migration that has not run yet.

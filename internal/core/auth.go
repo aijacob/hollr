@@ -106,6 +106,23 @@ func (a *App) Login(ctx context.Context, email, password, ip, ua string) (*Login
 	return a.startSession(ctx, u, u.TOTPEnabled, ip, ua)
 }
 
+// CheckPassword re-confirms a signed-in user's password (before sensitive
+// changes) without creating a session or writing a sign-in to the log.
+func (a *App) CheckPassword(ctx context.Context, u *User, password string) error {
+	if !loginLimiter.allow("email:"+strings.ToLower(u.Email), 8, 5*time.Minute) {
+		return Invalid("Too many attempts. Wait a few minutes and try again.")
+	}
+	fresh, err := a.GetUser(ctx, u.ID)
+	if err != nil || fresh.passwordHash == "" {
+		_ = bcrypt.CompareHashAndPassword(dummyHash(), []byte(password))
+		return Invalid("Your password is incorrect")
+	}
+	if bcrypt.CompareHashAndPassword([]byte(fresh.passwordHash), []byte(password)) != nil {
+		return Invalid("Your password is incorrect")
+	}
+	return nil
+}
+
 func (a *App) startSession(ctx context.Context, u *User, pending bool, ip, ua string) (*LoginResult, error) {
 	token := randToken(32)
 	ttl := SessionTTL
@@ -251,18 +268,40 @@ func totpCode(secret string, t time.Time) string {
 	return fmt.Sprintf("%06d", v%1000000)
 }
 
-func totpValid(secret, code string) bool {
+// totpMatch checks a code against the current step and one step either
+// side, and returns the step it matched.
+func totpMatch(secret, code string, now time.Time) (int64, bool) {
 	code = strings.ReplaceAll(strings.TrimSpace(code), " ", "")
 	if len(code) != 6 || secret == "" {
-		return false
+		return 0, false
 	}
-	now := time.Now()
 	for _, skew := range []time.Duration{0, -30 * time.Second, 30 * time.Second} {
-		if subtle.ConstantTimeCompare([]byte(totpCode(secret, now.Add(skew))), []byte(code)) == 1 {
-			return true
+		t := now.Add(skew)
+		if subtle.ConstantTimeCompare([]byte(totpCode(secret, t)), []byte(code)) == 1 {
+			return t.Unix() / 30, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+func totpValid(secret, code string) bool {
+	_, ok := totpMatch(secret, code, time.Now())
+	return ok
+}
+
+// useTOTP accepts a code once: the matched step must be newer than the last
+// one this user spent, so an intercepted code can't be replayed (RFC 6238 §5.2).
+func (a *App) useTOTP(ctx context.Context, u *User, code string) bool {
+	step, ok := totpMatch(a.userTOTPSecret(u), code, time.Now())
+	if !ok {
+		return false
+	}
+	res, err := a.DB.X(ctx, `UPDATE users SET totp_last_step = ? WHERE id = ? AND totp_last_step < ?`, step, u.ID, step)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n == 1
 }
 
 // TOTPSetup generates a new secret (not yet enabled) and a QR code.
@@ -277,7 +316,7 @@ func (a *App) TOTPSetup(ctx context.Context, u *User) (secret, uri, qrPNG string
 	if err != nil {
 		return "", "", "", err
 	}
-	if _, err := a.DB.X(ctx, `UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?`, a.Seal([]byte(secret)), u.ID); err != nil {
+	if _, err := a.DB.X(ctx, `UPDATE users SET totp_secret = ?, totp_enabled = 0, totp_last_step = 0 WHERE id = ?`, a.Seal([]byte(secret)), u.ID); err != nil {
 		return "", "", "", err
 	}
 	return secret, uri, "data:image/png;base64," + base64.StdEncoding.EncodeToString(png), nil
@@ -292,7 +331,10 @@ func (a *App) userTOTPSecret(u *User) string {
 }
 
 func (a *App) TOTPEnable(ctx context.Context, u *User, code, ip string) error {
-	if !totpValid(a.userTOTPSecret(u), code) {
+	if !loginLimiter.allow("totp:"+u.ID, 6, 5*time.Minute) {
+		return Invalid("Too many attempts. Wait a few minutes and try again.")
+	}
+	if !a.useTOTP(ctx, u, code) {
 		return Invalid("That code didn't match. Check your phone's clock and try again.")
 	}
 	_, err := a.DB.X(ctx, `UPDATE users SET totp_enabled = 1 WHERE id = ?`, u.ID)
@@ -303,7 +345,7 @@ func (a *App) TOTPEnable(ctx context.Context, u *User, code, ip string) error {
 }
 
 func (a *App) TOTPDisable(ctx context.Context, actor Actor, userID string) error {
-	_, err := a.DB.X(ctx, `UPDATE users SET totp_enabled = 0, totp_secret = '' WHERE id = ?`, userID)
+	_, err := a.DB.X(ctx, `UPDATE users SET totp_enabled = 0, totp_secret = '', totp_last_step = 0 WHERE id = ?`, userID)
 	if err == nil {
 		a.Audit(ctx, actor, "auth.2fa_disabled", "user", userID, nil)
 	}
@@ -322,7 +364,7 @@ func (a *App) VerifyTOTP(ctx context.Context, token, code, ip string) (*User, er
 	if !loginLimiter.allow("totp:"+u.ID, 6, 5*time.Minute) {
 		return nil, Invalid("Too many attempts. Sign in again.")
 	}
-	if !totpValid(a.userTOTPSecret(u), code) {
+	if !a.useTOTP(ctx, u, code) {
 		return nil, Invalid("That code didn't match")
 	}
 	_, err = a.DB.X(ctx, `UPDATE sessions SET mfa_pending = 0, expires_at = ? WHERE id = ?`,
@@ -342,7 +384,11 @@ func (a *App) NeedsSetup(ctx context.Context) bool {
 }
 
 // Setup creates the first admin. It only works while no human user exists.
+var setupMu sync.Mutex
+
 func (a *App) Setup(ctx context.Context, workspace, name, email, password, ip, ua string) (*LoginResult, error) {
+	setupMu.Lock()
+	defer setupMu.Unlock()
 	if !a.NeedsSetup(ctx) {
 		return nil, ErrForbidden
 	}
@@ -371,8 +417,12 @@ type SSOProvider struct {
 	ClientSecret   string   `json:"client_secret"`
 	AllowedDomains []string `json:"allowed_domains"`
 	AutoCreate     bool     `json:"auto_create"`
-	DefaultRole    string   `json:"default_role"`
-	Enabled        bool     `json:"enabled"`
+	// TrustEmail accepts the email claim even when the provider doesn't
+	// mark it verified. Only for single-tenant providers that control every
+	// address (for example a company's own Microsoft Entra ID tenant).
+	TrustEmail  bool   `json:"trust_email"`
+	DefaultRole string `json:"default_role"`
+	Enabled     bool   `json:"enabled"`
 }
 
 type SSOSettings struct {
@@ -454,7 +504,10 @@ func (a *App) SSOFinish(ctx context.Context, id, code, ip, ua string) (*LoginRes
 		return nil, err
 	}
 	email := strings.ToLower(claims.Email)
-	if email == "" || (claims.EmailVerified != nil && !*claims.EmailVerified) {
+	verified := claims.EmailVerified != nil && *claims.EmailVerified
+	if email == "" || (!verified && !p.TrustEmail) {
+		// Matching accounts on an unverified email would let anyone who can
+		// set that address at the provider sign in as the Hollr user.
 		return nil, Invalid("Your identity provider didn't share a verified email")
 	}
 	if len(p.AllowedDomains) > 0 {

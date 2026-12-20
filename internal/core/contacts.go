@@ -211,7 +211,7 @@ func (a *App) UpdateContact(ctx context.Context, actor Actor, id string, in Cont
 	if actor.Type == "user" || actor.Type == "api" {
 		a.Audit(ctx, actor, "contact.updated", "contact", id, nil)
 	}
-	a.Hub.Publish(Event{Type: "contact.updated", Data: c})
+	a.Hub.Publish(Event{Type: "contact.updated", Data: c, Perm: "contacts:read"})
 	return a.GetContact(ctx, id)
 }
 

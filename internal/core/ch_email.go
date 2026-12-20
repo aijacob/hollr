@@ -83,10 +83,7 @@ func (c *emailChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversatio
 	htmlBody = `<!doctype html><html><body` + dir + ` style="font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;font-size:15px;line-height:1.5;color:#1f2328">` +
 		htmlBody + `</body></html>`
 
-	var atts []Attachment
-	for _, at := range msg.Attachments {
-		atts = append(atts, at)
-	}
+	atts := append([]Attachment(nil), msg.Attachments...)
 	raw, err := c.a.buildMIME(cfg.FromName, cfg.Address, contact.DisplayName(), contact.Email, subject, msgID, refs, text, htmlBody, atts)
 	if err != nil {
 		return "", PermanentError{err.Error()}

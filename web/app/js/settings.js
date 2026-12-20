@@ -572,6 +572,8 @@ PAGES.sso = async (el) => {
     h("div.row-2", field(t("Client ID"), h("input", { value: p.client_id || "", dir: "ltr", oninput: (e) => (p.client_id = e.target.value) })), field(t("Client secret"), h("input", { type: "password", value: p.client_secret || "", oninput: (e) => (p.client_secret = e.target.value) }))),
     field(t("Allowed email domains"), h("input", { value: (p.allowed_domains || []).join(", "), placeholder: "oldport.ae", dir: "ltr", oninput: (e) => (p.allowed_domains = lines(e.target.value)) })),
     toggle(t("Create agents on first sign-in"), p.auto_create, (v) => (p.auto_create = v)),
+    toggle(t("Trust email addresses this provider hasn't verified"), p.trust_email, (v) => (p.trust_email = v)),
+    h("p.hint", t("Leave this off unless the provider is your own single-tenant directory, such as your company's Microsoft Entra ID tenant. Otherwise anyone who can set an email address there could sign in as that agent.")),
     p.auto_create ? field(t("Role for new agents"), select(S.boot.roles.map((r) => ({ value: r.id, label: r.name })), p.default_role || "agent", (v) => (p.default_role = v))) : null,
     toggle(t("Enabled"), p.enabled, (v) => (p.enabled = v)),
     p.id ? h("p.hint", t("Redirect URI:"), " ", h("code", s.callback_base + p.id + "/callback")) : h("p.hint", t("Save to get the redirect URI.")))));
