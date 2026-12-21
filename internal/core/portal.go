@@ -61,9 +61,16 @@ func (a *App) ExchangePortalLogin(ctx context.Context, token string) (string, er
 	if a.DB.Row(ctx, `SELECT contact_id, expires_at FROM portal_tokens WHERE id = ? AND kind = 'login'`, h).Scan(&cid, &exp) != nil || exp < db.Now() {
 		return "", Invalid("This link has expired. Request a new one.")
 	}
-	_, _ = a.DB.X(ctx, `DELETE FROM portal_tokens WHERE id = ?`, h)
+	// Deleting is the redemption: of two racing requests only one wins.
+	res, err := a.DB.X(ctx, `DELETE FROM portal_tokens WHERE id = ? AND kind = 'login'`, h)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", Invalid("This link has expired. Request a new one.")
+	}
 	session := randToken(32)
-	_, err := a.DB.X(ctx, `INSERT INTO portal_tokens (id, contact_id, kind, expires_at, created_at) VALUES (?, ?, 'session', ?, ?)`,
+	_, err = a.DB.X(ctx, `INSERT INTO portal_tokens (id, contact_id, kind, expires_at, created_at) VALUES (?, ?, 'session', ?, ?)`,
 		hashToken(session), cid, time.Now().Add(30*24*time.Hour).UnixMilli(), db.Now())
 	return session, err
 }

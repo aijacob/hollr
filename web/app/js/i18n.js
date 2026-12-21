@@ -185,7 +185,7 @@ export const AR = {
   "View": "عرض", "View original email": "عرض البريد الأصلي", "View public site": "عرض الموقع العام", "Views": "طرق العرض", "Visitor": "زائر", "Volume": "حجم المحادثات",
   "Wait time after resolving before the survey goes out.": "مدة الانتظار بعد الحل قبل إرسال الاستبيان.", "Waiting {d}": "ينتظر منذ {d}", "Wake up on": "إعادة الفتح في", "Warn the assignee before (minutes)": "تنبيه المسؤول قبل (دقائق)",
   "Webhook (needs a public https URL)": "Webhook (يتطلب رابط https عام)", "Webhooks": "Webhooks", "Welcome to Hollr": "أهلاً بك في Hollr", "What each kind of agent is allowed to do.": "ما يُسمح لكل نوع من الموظفين بفعله.",
-  "What it does": "ماذا يفعل", "WhatsApp": "واتساب", "WhatsApp Business Account ID": "معرّف حساب واتساب للأعمال", "WhatsApp template": "قالب واتساب", "When": "عندما",
+  "What it does": "ماذا يفعل", "WhatsApp": "واتساب", "WhatsApp Business Account ID": "معرّف حساب واتساب للأعمال", "WhatsApp template": "قالب واتساب", "Sent through {a}; the reply address isn't verified": "أُرسلت عبر {a}؛ عنوان الرد غير موثّق", "When": "عندما",
   "When your team is working. Used by SLAs, the widget's online status and automations.": "أوقات عمل فريقك. تُستخدم في مستوى الخدمة وحالة الاتصال في نافذة الدردشة والأتمتة.",
   "Who": "من", "Who can use it": "من يمكنه استخدامه", "Who changed what, and when. Sign-ins, settings, data changes and API keys.": "من غيّر ماذا ومتى. عمليات الدخول والإعدادات وتغييرات البيانات والمفاتيح.",
   "Work email": "بريد العمل", "Workspace name": "اسم مساحة العمل", "Write a private note. Type @ to mention a teammate.": "اكتب ملاحظة خاصة. اكتب @ للإشارة لزميل.",

@@ -228,7 +228,7 @@ export function initials(name) {
 }
 const palette = ["#3B4A8F", "#0F8B8D", "#8B5A2B", "#7A3E9D", "#2F6B3B", "#A33B4B", "#4E6E8E", "#9A6B00"];
 export function avatar(name, src, size = 28) {
-  if (src) return h("img.avatar", { src, alt: "", width: size, height: size, style: { width: size + "px", height: size + "px" } });
+  if (src && /^(https:\/\/|\/files\/|data:image\/(png|jpeg|gif|webp);)/i.test(src)) return h("img.avatar", { src, alt: "", width: size, height: size, style: { width: size + "px", height: size + "px" } });
   let hash = 0; for (const c of name || "?") hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
   return h("span.avatar", { "aria-hidden": "true", style: { width: size + "px", height: size + "px", background: palette[hash % palette.length], fontSize: Math.round(size * 0.4) + "px" } }, initials(name));
 }

@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -90,7 +91,23 @@ func (s *Server) ssoProviders(w http.ResponseWriter, r *http.Request) {
 			out = append(out, map[string]string{"id": p.ID, "name": p.Name, "url": "/auth/sso/" + p.ID + "/start"})
 		}
 	}
-	writeJSON(w, 200, map[string]any{"providers": out, "password_disabled": sso.DisablePassword})
+	res := map[string]any{"providers": out, "password_disabled": sso.DisablePassword}
+	// A failed SSO sign-in leaves its message in a cookie only this origin
+	// can set, so a crafted link can't put words on the login page.
+	if c, err := r.Cookie(ssoErrorCookie); err == nil {
+		if msg, err := url.QueryUnescape(c.Value); err == nil && msg != "" {
+			res["sso_error"] = msg
+		}
+		setCookie(w, r, ssoErrorCookie, "", -1, "/")
+	}
+	writeJSON(w, 200, res)
+}
+
+const ssoErrorCookie = "hollr_sso_error"
+
+func ssoFail(w http.ResponseWriter, r *http.Request, msg string) {
+	setCookie(w, r, ssoErrorCookie, url.QueryEscape(msg), 5*time.Minute, "/")
+	http.Redirect(w, r, "/?sso_error=1", http.StatusFound)
 }
 
 func (s *Server) ssoStart(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +115,7 @@ func (s *Server) ssoStart(w http.ResponseWriter, r *http.Request) {
 	u, err := s.app.SSOStart(r.Context(), r.PathValue("id"), state)
 	if err != nil {
 		s.log.Warn("sso start", "err", err)
-		http.Redirect(w, r, "/?sso_error="+urlq("Single sign-on isn't configured correctly"), http.StatusFound)
+		ssoFail(w, r, "Single sign-on isn't configured correctly")
 		return
 	}
 	setCookie(w, r, "hollr_sso_state", state, 10*time.Minute, "/auth/sso/")
@@ -108,12 +125,13 @@ func (s *Server) ssoStart(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	c, err := r.Cookie("hollr_sso_state")
 	if err != nil || c.Value == "" || c.Value != r.URL.Query().Get("state") {
-		http.Redirect(w, r, "/?sso_error="+urlq("Sign-in expired. Try again."), http.StatusFound)
+		ssoFail(w, r, "Sign-in expired. Try again.")
 		return
 	}
 	setCookie(w, r, "hollr_sso_state", "", -1, "/auth/sso/")
 	if e := r.URL.Query().Get("error"); e != "" {
-		http.Redirect(w, r, "/?sso_error="+urlq(r.URL.Query().Get("error_description")), http.StatusFound)
+		s.log.Warn("sso provider error", "error", e, "description", r.URL.Query().Get("error_description"))
+		ssoFail(w, r, "Your identity provider didn't complete the sign-in")
 		return
 	}
 	res, err := s.app.SSOFinish(r.Context(), r.PathValue("id"), r.URL.Query().Get("code"), clientIP(r), r.UserAgent())
@@ -123,7 +141,7 @@ func (s *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 			msg = ve.Msg
 		}
 		s.log.Warn("sso callback", "err", err)
-		http.Redirect(w, r, "/?sso_error="+urlq(msg), http.StatusFound)
+		ssoFail(w, r, msg)
 		return
 	}
 	ttl := core.SessionTTL

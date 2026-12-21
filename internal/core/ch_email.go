@@ -18,12 +18,16 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
+	"github.com/emersion/go-message"
 	_ "github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type emailChannel struct{ a *App }
@@ -84,7 +88,8 @@ func (c *emailChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversatio
 		htmlBody + `</body></html>`
 
 	atts := append([]Attachment(nil), msg.Attachments...)
-	raw, err := c.a.buildMIME(cfg.FromName, cfg.Address, contact.DisplayName(), contact.Email, subject, msgID, refs, text, htmlBody, atts)
+	auto := msg.SenderType == "system" || msg.SenderType == "bot"
+	raw, err := c.a.buildMIME(cfg.FromName, cfg.Address, contact.DisplayName(), contact.Email, subject, msgID, refs, text, htmlBody, atts, auto)
 	if err != nil {
 		return "", PermanentError{err.Error()}
 	}
@@ -100,6 +105,48 @@ func (c *emailChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversatio
 
 func encodeHeader(s string) string { return mime.QEncoding.Encode("utf-8", s) }
 
+// foldHeader encodes a non-ASCII header value as base64 encoded-words of at
+// most 72 characters each, folded onto continuation lines, so long Arabic
+// subjects stay within the mail line limits.
+func foldHeader(s string) string {
+	if isPlainASCII(s) {
+		return s // fine as is; RFC 5322 allows up to 998 characters
+	}
+	var words []string
+	var chunk []rune
+	flush := func() {
+		if len(chunk) > 0 {
+			// Always encode, even an ASCII-only chunk: whitespace between
+			// encoded words is dropped when read, but not next to plain text.
+			words = append(words, "=?utf-8?b?"+base64.StdEncoding.EncodeToString([]byte(string(chunk)))+"?=")
+			chunk = chunk[:0]
+		}
+	}
+	size := 0
+	for _, r := range s {
+		n := len(string(r))
+		// 45 bytes of UTF-8 encode to 60 base64 characters, plus the
+		// "=?utf-8?b?" and "?=" wrapper: 72 in all.
+		if size+n > 45 {
+			flush()
+			size = 0
+		}
+		chunk = append(chunk, r)
+		size += n
+	}
+	flush()
+	return strings.Join(words, "\r\n ")
+}
+
+func isPlainASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 func formatAddr(name, addr string) string {
 	if name == "" {
 		return "<" + addr + ">"
@@ -107,12 +154,16 @@ func formatAddr(name, addr string) string {
 	return encodeHeader(name) + " <" + addr + ">"
 }
 
-func (a *App) buildMIME(fromName, from, toName, to, subject, msgID string, refs []string, text, htmlBody string, atts []Attachment) ([]byte, error) {
+// buildMIME assembles the message. auto marks mail no person wrote
+// (automations, AI, CSAT, notifications) with Auto-Submitted, which stops
+// vacation responders from looping; a human reply must not carry it, or
+// other helpdesks discard it.
+func (a *App) buildMIME(fromName, from, toName, to, subject, msgID string, refs []string, text, htmlBody string, atts []Attachment, auto bool) ([]byte, error) {
 	var buf bytes.Buffer
 	h := func(k, v string) { fmt.Fprintf(&buf, "%s: %s\r\n", k, v) }
 	h("From", formatAddr(fromName, from))
 	h("To", formatAddr(toName, to))
-	h("Subject", encodeHeader(subject))
+	h("Subject", foldHeader(subject))
 	h("Date", time.Now().Format(time.RFC1123Z))
 	h("Message-ID", "<"+msgID+">")
 	if len(refs) > 0 {
@@ -124,7 +175,9 @@ func (a *App) buildMIME(fromName, from, toName, to, subject, msgID string, refs 
 		h("References", strings.Join(br, " "))
 	}
 	h("MIME-Version", "1.0")
-	h("Auto-Submitted", "auto-replied") // stops vacation responders from looping back
+	if auto {
+		h("Auto-Submitted", "auto-replied")
+	}
 	h("X-Mailer", "Hollr/"+Version)
 
 	mixed := multipart.NewWriter(&buf)
@@ -261,7 +314,7 @@ func (c *emailChannel) Poll(ctx context.Context, inbox *Inbox) error {
 	var cl *client.Client
 	var err error
 	if port == 143 {
-		cl, err = client.Dial(addr)
+		cl, err = client.DialWithDialer(&net.Dialer{Timeout: 20 * time.Second}, addr)
 		if err == nil {
 			err = cl.StartTLS(&tls.Config{ServerName: cfg.IMAPHost, MinVersion: tls.VersionTLS12})
 		}
@@ -280,8 +333,19 @@ func (c *emailChannel) Poll(ctx context.Context, inbox *Inbox) error {
 	if folder == "" {
 		folder = "INBOX"
 	}
-	if _, err := cl.Select(folder, false); err != nil {
+	mbox, err := cl.Select(folder, false)
+	if err != nil {
 		return fmt.Errorf("imap select: %w", err)
+	}
+	if mbox.UidValidity != 0 && mbox.UidValidity != cfg.UIDValidity {
+		// The server renumbered the mailbox (or it is a different one): the
+		// old cursor means nothing now. Message-ID dedupe covers overlap.
+		if cfg.UIDValidity != 0 {
+			cfg.LastUID = 0
+			c.a.updateInboxConfig(ctx, inbox, "last_uid", 0)
+		}
+		cfg.UIDValidity = mbox.UidValidity
+		c.a.updateInboxConfig(ctx, inbox, "uid_validity", mbox.UidValidity)
 	}
 	crit := imap.NewSearchCriteria()
 	if cfg.LastUID == 0 {
@@ -314,23 +378,36 @@ func (c *emailChannel) Poll(ctx context.Context, inbox *Inbox) error {
 	msgs := make(chan *imap.Message, 10)
 	done := make(chan error, 1)
 	go func() { done <- cl.UidFetch(set, []imap.FetchItem{imap.FetchUid, section.FetchItem()}, msgs) }()
-	maxUID := cfg.LastUID
 	var processed []uint32
+	var failed uint32 // lowest UID that couldn't be saved; retried next poll
 	for m := range msgs {
-		if m.Uid > maxUID {
-			maxUID = m.Uid
-		}
 		body := m.GetBody(section)
 		if body == nil {
 			continue
 		}
+		if failed != 0 && m.Uid > failed {
+			continue // keep order: nothing past a failure is marked done
+		}
 		if err := c.ingest(ctx, inbox, cfg, body); err != nil {
 			c.a.Log.Warn("email ingest", "inbox", inbox.Name, "uid", m.Uid, "err", err)
+			key := fmt.Sprintf("%s:%d:%d", inbox.ID, cfg.UIDValidity, m.Uid)
+			if !skippable(err) && !giveUpOn(key) {
+				if failed == 0 || m.Uid < failed {
+					failed = m.Uid
+				}
+				continue
+			}
 		}
 		processed = append(processed, m.Uid)
 	}
 	if err := <-done; err != nil {
 		return fmt.Errorf("imap fetch: %w", err)
+	}
+	maxUID := cfg.LastUID
+	for _, u := range processed {
+		if u > maxUID && (failed == 0 || u < failed) {
+			maxUID = u
+		}
 	}
 	if len(processed) > 0 {
 		seen := new(imap.SeqSet)
@@ -362,30 +439,34 @@ func stripQuoted(text string) string {
 
 func (c *emailChannel) ingest(ctx context.Context, inbox *Inbox, cfg EmailConfig, r io.Reader) error {
 	mr, err := mail.CreateReader(r)
-	if err != nil {
-		return err
+	if err != nil && !message.IsUnknownCharset(err) {
+		return PermanentError{"unreadable email: " + err.Error()}
 	}
 	h := mr.Header
 	// Skip bounces, vacation replies and our own messages to avoid loops.
 	if as := strings.ToLower(h.Get("Auto-Submitted")); as != "" && as != "no" {
 		return nil
 	}
-	if h.Get("X-Autoreply") != "" || h.Get("X-Autorespond") != "" || strings.EqualFold(h.Get("Precedence"), "bulk") ||
+	if h.Get("X-Autoreply") != "" || h.Get("X-Autorespond") != "" || strings.EqualFold(h.Get("Precedence"), "bulk") || strings.EqualFold(h.Get("Precedence"), "junk") ||
 		strings.EqualFold(h.Get("Precedence"), "auto_reply") {
 		return nil
 	}
 	froms, _ := h.AddressList("From")
 	if len(froms) == 0 {
-		return errors.New("no From")
+		return PermanentError{"email has no From address"}
 	}
 	from := froms[0]
 	email := strings.ToLower(from.Address)
 	if email == strings.ToLower(cfg.Address) || strings.HasPrefix(email, "mailer-daemon@") || strings.HasPrefix(email, "postmaster@") {
 		return nil
 	}
+	via := ""
 	if rt, _ := h.AddressList("Reply-To"); len(rt) > 0 && rt[0].Address != "" {
 		// Contact forms often send from a no-reply address with Reply-To set.
+		// Reply-To is not authenticated, so such a message is filed under the
+		// reply address but never joins an existing conversation by subject.
 		if strings.Contains(email, "noreply") || strings.Contains(email, "no-reply") {
+			via = email
 			email = strings.ToLower(rt[0].Address)
 			if rt[0].Name != "" {
 				from.Name = rt[0].Name
@@ -397,28 +478,45 @@ func (c *emailChannel) ingest(ctx context.Context, inbox *Inbox, cfg EmailConfig
 	inReplyTo, _ := h.MsgIDList("In-Reply-To")
 	refs, _ := h.MsgIDList("References")
 
-	var textBody, htmlBody string
+	var textParts []string
+	var htmlBody string
 	var attachments []string
 	for {
 		p, err := mr.NextPart()
 		if err == io.EOF {
 			break
 		}
-		if err != nil {
-			break
+		if err != nil && (p == nil || !message.IsUnknownCharset(err)) {
+			break // a broken part ends the walk; keep what we have
 		}
 		switch ph := p.Header.(type) {
 		case *mail.InlineHeader:
-			ct, _, _ := ph.ContentType()
-			b, _ := io.ReadAll(io.LimitReader(p.Body, 2<<20))
+			ct, params, _ := ph.ContentType()
+			_, isFile := params["name"]
+			if disp, dp, _ := ph.ContentDisposition(); disp == "inline" && dp["filename"] != "" {
+				isFile = true
+			}
 			switch {
-			case ct == "text/plain" && textBody == "":
-				textBody = string(b)
-			case ct == "text/html" && htmlBody == "":
+			case ct == "text/plain" && !isFile:
+				b, _ := io.ReadAll(io.LimitReader(p.Body, 2<<20))
+				textParts = append(textParts, string(b))
+			case ct == "text/html" && htmlBody == "" && !isFile:
+				b, _ := io.ReadAll(io.LimitReader(p.Body, 2<<20))
 				htmlBody = string(b)
-			case strings.HasPrefix(ct, "image/"):
-				name := "image" + extFor(ct)
-				if at, err := c.a.SaveAttachment(ctx, name, ct, bytes.NewReader(b)); err == nil {
+			default:
+				// Inline images, and files some mail apps mark inline (Apple
+				// Mail sends PDFs this way), are kept as attachments whole.
+				name := ""
+				if _, dp, err := ph.ContentDisposition(); err == nil {
+					name = dp["filename"]
+				}
+				if name == "" {
+					name = params["name"]
+				}
+				if name == "" {
+					name = strings.SplitN(ct, "/", 2)[0] + extFor(ct)
+				}
+				if at, err := c.a.SaveAttachment(ctx, name, ct, p.Body); err == nil {
 					attachments = append(attachments, at.ID)
 				}
 			}
@@ -430,12 +528,15 @@ func (c *emailChannel) ingest(ctx context.Context, inbox *Inbox, cfg EmailConfig
 			}
 		}
 	}
-	content := textBody
+	content := strings.Join(textParts, "\n\n")
 	if strings.TrimSpace(content) == "" && htmlBody != "" {
 		content = stripHTML(htmlBody)
 	}
 	content = stripQuoted(strings.ReplaceAll(content, "\r\n", "\n"))
 	meta := map[string]any{"from": email, "subject": subject}
+	if via != "" {
+		meta["via"] = via
+	}
 	if htmlBody != "" && len(htmlBody) < 400<<10 {
 		meta["html"] = sanitizeHTML(htmlBody)
 	}
@@ -459,7 +560,7 @@ func (c *emailChannel) ingest(ctx context.Context, inbox *Inbox, cfg EmailConfig
 	replyTo := append(inReplyTo, refs...)
 	conv, _, err := c.a.ReceiveMessage(ctx, InboundMessage{
 		Inbox: inbox, Contact: contact, Content: content, Subject: subject, ExternalID: msgID,
-		ThreadRef: threadRef, ReplyTo: replyTo, Attachments: attachments, Meta: meta,
+		ThreadRef: threadRef, ReplyTo: replyTo, Attachments: attachments, Meta: meta, Unverified: via != "",
 	})
 	if err == nil && conv != nil && conv.Language == "" {
 		if l := DetectScript(content); l != "" {
@@ -467,6 +568,27 @@ func (c *emailChannel) ingest(ctx context.Context, inbox *Inbox, cfg EmailConfig
 		}
 	}
 	return err
+}
+
+// skippable reports whether an inbound message failed for good (bad mail,
+// a blocked sender) rather than for a reason worth retrying (a database
+// hiccup), so polling can move past it.
+func skippable(err error) bool {
+	var perm PermanentError
+	var ve ValidationError
+	var pg *pgconn.PgError
+	// Postgres class 22 is "data exception": the same data fails every time.
+	return asPermanent(err, &perm) || errors.As(err, &ve) || (errors.As(err, &pg) && strings.HasPrefix(pg.Code, "22"))
+}
+
+// imapFailures counts consecutive failed attempts per inbox and UID, so one
+// message that keeps failing for an unforeseen reason is eventually passed
+// over instead of holding up the mailbox for good.
+var imapFailures sync.Map
+
+func giveUpOn(key string) bool {
+	n, _ := imapFailures.LoadOrStore(key, new(atomic.Int32))
+	return n.(*atomic.Int32).Add(1) >= 5
 }
 
 func extFor(ct string) string {
@@ -510,7 +632,7 @@ func (a *App) SendSystemEmail(ctx context.Context, to, subject, htmlBody string)
 	}
 	domain := s.From[strings.LastIndex(s.From, "@")+1:]
 	raw, err := a.buildMIME(orDefault(s.FromName, a.General().Name), s.From, "", to, subject, "hollr.sys."+randToken(8)+"@"+domain,
-		nil, stripHTML(htmlBody), htmlBody, nil)
+		nil, stripHTML(htmlBody), htmlBody, nil, true)
 	if err != nil {
 		return err
 	}

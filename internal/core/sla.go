@@ -142,9 +142,23 @@ func (p SLAPolicy) applies(c *Conversation) bool {
 }
 
 // applySLA (re)computes the SLA targets for a conversation.
-func (a *App) applySLA(ctx context.Context, conv *Conversation) {
+// applySLA picks the policy for conv and sets its due times. restart starts
+// the resolution clock now (a reopened conversation) and clears an earlier
+// breach; otherwise the clock keeps its start (creation or the last reopen)
+// and a recorded breach stays recorded.
+func (a *App) applySLA(ctx context.Context, conv *Conversation, restart bool) {
 	var policyID string
 	var first, resolve int64
+	started := conv.CreatedAt
+	if restart {
+		started = time.Now().UnixMilli()
+		_, _ = a.DB.X(ctx, `UPDATE conversations SET sla_started_at = ? WHERE id = ?`, started, conv.ID)
+	} else {
+		var s int64
+		if a.DB.Row(ctx, `SELECT sla_started_at FROM conversations WHERE id = ?`, conv.ID).Scan(&s) == nil && s > 0 {
+			started = s
+		}
+	}
 	for _, p := range typedConfig[SLAPolicy](a, ctx, "sla") {
 		if !p.Data.applies(conv) {
 			continue
@@ -163,23 +177,26 @@ func (a *App) applySLA(ctx context.Context, conv *Conversation) {
 			first = bh.AddBusinessMinutes(start, p.Data.FirstResponseMins).UnixMilli()
 		}
 		if p.Data.ResolutionMins > 0 {
-			resolve = bh.AddBusinessMinutes(time.UnixMilli(conv.CreatedAt), p.Data.ResolutionMins).UnixMilli()
+			resolve = bh.AddBusinessMinutes(time.UnixMilli(started), p.Data.ResolutionMins).UnixMilli()
 		}
 		break
 	}
-	_, _ = a.DB.X(ctx, `UPDATE conversations SET sla_policy_id = ?, sla_first_due = ?, sla_resolve_due = ?, sla_breached = 0 WHERE id = ?`,
-		policyID, first, resolve, conv.ID)
+	q := `UPDATE conversations SET sla_policy_id = ?, sla_first_due = ?, sla_resolve_due = ? WHERE id = ?`
+	if restart {
+		q = `UPDATE conversations SET sla_policy_id = ?, sla_first_due = ?, sla_resolve_due = ?, sla_breached = 0 WHERE id = ?`
+	}
+	_, _ = a.DB.X(ctx, q, policyID, first, resolve, conv.ID)
 }
 
 var (
 	slaWarnMu sync.Mutex
-	slaWarned = map[string]bool{}
+	slaWarned = map[string]int64{} // "conv:due" -> due, pruned once due is long past
 )
 
 func (a *App) checkSLAs(ctx context.Context) {
 	now := time.Now().UnixMilli()
 	rows, err := a.DB.Q(ctx, `SELECT id, sla_policy_id, sla_first_due, sla_resolve_due, first_response_at FROM conversations
-		WHERE status IN ('open','pending') AND sla_breached = 0 AND sla_policy_id <> '' AND (sla_first_due > 0 OR sla_resolve_due > 0)`)
+		WHERE status IN `+a.statusesIn(ctx, "open", "pending")+` AND sla_breached = 0 AND sla_policy_id <> '' AND (sla_first_due > 0 OR sla_resolve_due > 0)`)
 	if err != nil {
 		return
 	}
@@ -217,9 +234,14 @@ func (a *App) checkSLAs(ctx context.Context) {
 				}
 				key := fmt.Sprintf("%s:%d", r.id, due)
 				slaWarnMu.Lock()
-				seen := slaWarned[key]
+				_, seen := slaWarned[key]
 				if !seen && due > 0 && due-now < warn {
-					slaWarned[key] = true
+					slaWarned[key] = due
+				}
+				for k, d := range slaWarned {
+					if d < now-24*3600*1000 {
+						delete(slaWarned, k)
+					}
 				}
 				slaWarnMu.Unlock()
 				if !seen && due > 0 && due-now < warn {

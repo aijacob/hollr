@@ -71,6 +71,15 @@ func (l *limiter) allow(key string, max int, window time.Duration) bool {
 		return false
 	}
 	l.hits[key] = append(kept, now)
+	if len(l.hits) > 10000 {
+		// Keys are per IP and per address, so a spray of attempts would
+		// grow the map forever; forget keys idle for an hour.
+		for k, ts := range l.hits {
+			if len(ts) == 0 || now.Sub(ts[len(ts)-1]) > time.Hour {
+				delete(l.hits, k)
+			}
+		}
+	}
 	return true
 }
 
@@ -539,7 +548,7 @@ func (a *App) SSOFinish(ctx context.Context, id, code, ip, ua string) (*LoginRes
 			_, _ = a.DB.X(ctx, `UPDATE users SET avatar = ? WHERE id = ?`, claims.Picture, u.ID)
 		}
 	}
-	if err != nil {
+	if err != nil || u.IsBot {
 		return nil, Invalid("No agent account exists for %s", email)
 	}
 	if u.Status != "active" {

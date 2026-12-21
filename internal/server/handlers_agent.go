@@ -2,13 +2,10 @@ package server
 
 import (
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/aijacob/hollr/internal/core"
 )
-
-func urlq(s string) string { return url.QueryEscape(s) }
 
 func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -116,7 +113,7 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	contact, _ := s.app.GetContact(ctx, conv.Contact.ID)
-	history, _, _ := s.app.ListConversations(ctx, nil, core.ConvFilter{ContactID: conv.Contact.ID, Limit: 10})
+	history, _, _ := s.app.ListConversations(ctx, userFrom(r), core.ConvFilter{ContactID: conv.Contact.ID, Limit: 10})
 	var others []*core.Conversation
 	for _, h := range history {
 		if h.ID != conv.ID {
@@ -397,6 +394,26 @@ func (s *Server) updateContact(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if in.Email != nil || in.Phone != nil {
+		cur, err := s.app.GetContact(r.Context(), r.PathValue("id"))
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		changed := (in.Email != nil && !strings.EqualFold(strings.TrimSpace(*in.Email), cur.Email)) ||
+			(in.Phone != nil && strings.TrimSpace(*in.Phone) != cur.Phone)
+		if changed {
+			ok, err := s.app.SeesAllConversationsOf(r.Context(), userFrom(r), cur.ID)
+			if err != nil {
+				s.fail(w, r, err)
+				return
+			}
+			if !ok {
+				s.fail(w, r, core.Invalid("Only someone who can see all of this contact's conversations can change their email or phone"))
+				return
+			}
+		}
+	}
 	c, err := s.app.UpdateContact(r.Context(), actor(r), r.PathValue("id"), in)
 	if err != nil {
 		s.fail(w, r, err)
@@ -438,6 +455,17 @@ func (s *Server) mergeContacts(w http.ResponseWriter, r *http.Request) {
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	for _, id := range []string{r.PathValue("id"), in.SourceID} {
+		ok, err := s.app.SeesAllConversationsOf(r.Context(), userFrom(r), id)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if !ok {
+			s.fail(w, r, core.ErrForbidden)
+			return
+		}
 	}
 	c, err := s.app.MergeContacts(r.Context(), actor(r), r.PathValue("id"), in.SourceID)
 	if err != nil {

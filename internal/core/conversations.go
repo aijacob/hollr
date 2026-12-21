@@ -211,7 +211,7 @@ func (a *App) ListConversations(ctx context.Context, u *User, f ConvFilter) ([]*
 	switch f.Status {
 	case "":
 	case "active":
-		where += ` AND c.status IN ('open','pending')`
+		where += ` AND c.status IN ` + a.statusesIn(ctx, "open", "pending")
 	default:
 		where += ` AND c.status = ?`
 		args = append(args, f.Status)
@@ -237,10 +237,10 @@ func (a *App) ListConversations(ctx context.Context, u *User, f ConvFilter) ([]*
 		args = append(args, f.Tag)
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
-		like := "%" + q + "%"
-		lk := a.DB.Like()
-		cond := `(ct.name ` + lk + ` ? OR ct.email ` + lk + ` ? OR ct.phone ` + lk + ` ? OR c.subject ` + lk + ` ?
-			OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.kind <> 'activity' AND (m.content ` + lk + ` ? OR m.translation ` + lk + ` ?))`
+		like := db.Contains(q)
+		lk := a.DB.Like
+		cond := `(` + lk("ct.name") + ` OR ` + lk("ct.email") + ` OR ` + lk("ct.phone") + ` OR ` + lk("c.subject") + `
+			OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.kind <> 'activity' AND (` + lk("m.content") + ` OR ` + lk("m.translation") + `))`
 		args = append(args, like, like, like, like, like, like)
 		if n, err := strconv.ParseInt(strings.TrimPrefix(q, "#"), 10, 64); err == nil {
 			cond += ` OR c.number = ?`
@@ -298,11 +298,12 @@ func (a *App) ListConversations(ctx context.Context, u *User, f ConvFilter) ([]*
 // Counts powers the sidebar badges.
 func (a *App) ConversationCounts(ctx context.Context, u *User) (map[string]int, error) {
 	vis, args := visibility(u)
+	active := a.statusesIn(ctx, "open", "pending")
 	q := `SELECT
-		COALESCE(SUM(CASE WHEN c.assignee_id = ? AND c.status IN ('open','pending') THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN c.assignee_id IS NULL AND c.status IN ('open','pending') THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN c.status IN ('open','pending') THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN c.sla_breached = 1 AND c.status IN ('open','pending') THEN 1 ELSE 0 END),0)
+		COALESCE(SUM(CASE WHEN c.assignee_id = ? AND c.status IN ` + active + ` THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN c.assignee_id IS NULL AND c.status IN ` + active + ` THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN c.status IN ` + active + ` THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN c.sla_breached = 1 AND c.status IN ` + active + ` THEN 1 ELSE 0 END),0)
 		FROM conversations c WHERE ` + vis
 	var mine, unassigned, all, breached int
 	if err := a.DB.Row(ctx, q, append([]any{u.ID}, args...)...).Scan(&mine, &unassigned, &all, &breached); err != nil {
@@ -324,11 +325,17 @@ type InboundMessage struct {
 	ReplyTo     []string
 	Attachments []string // attachment ids already saved
 	Meta        map[string]any
+	// Unverified marks a sender identity taken from an unauthenticated
+	// header (email Reply-To); such a message always starts a new thread.
+	Unverified bool
 }
 
+// nextNumber hands out conversation numbers from a counter row. Updating
+// the row locks it until the transaction ends, so concurrent creators queue
+// instead of colliding on MAX(number)+1.
 func (a *App) nextNumber(ctx context.Context, tx *db.Tx) (int64, error) {
 	var n int64
-	err := tx.Row(ctx, `SELECT COALESCE(MAX(number), 1000) + 1 FROM conversations`).Scan(&n)
+	err := tx.Row(ctx, `UPDATE counters SET n = n + 1 WHERE name = 'conversation' RETURNING n`).Scan(&n)
 	return n, err
 }
 
@@ -355,7 +362,7 @@ func (a *App) createConversation(ctx context.Context, inbox *Inbox, contact *Con
 			}
 			_, err = tx.X(ctx, `INSERT INTO conversations (id, number, inbox_id, contact_id, subject, status, team_id, language, external_ref,
 				ai_active, created_at, updated_at, last_message_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, n, inbox.ID, contact.ID, truncate(subject, 250), status, team, lang, ref, b2i(inbox.AIEnabled && a.AI().Enabled), now, now, now)
+				id, n, inbox.ID, contact.ID, truncate(cleanText(subject), 250), status, team, lang, ref, b2i(inbox.AIEnabled && a.AI().Enabled), now, now, now)
 			return err
 		})
 		if err == nil || !isUnique(err) {
@@ -369,7 +376,7 @@ func (a *App) createConversation(ctx context.Context, inbox *Inbox, contact *Con
 	if err != nil {
 		return nil, err
 	}
-	a.applySLA(ctx, conv)
+	a.applySLA(ctx, conv, false)
 	return a.getConv(ctx, id)
 }
 
@@ -377,6 +384,11 @@ func (a *App) createConversation(ctx context.Context, inbox *Inbox, contact *Con
 func (a *App) findThread(ctx context.Context, in InboundMessage) (*Conversation, error) {
 	var id string
 	if in.Inbox.Channel == "email" {
+		if in.Unverified {
+			// The sender is only claimed (Reply-To): start a new thread
+			// rather than trust references to an existing one.
+			return nil, ErrNotFound
+		}
 		refs := append([]string{in.ThreadRef}, in.ReplyTo...)
 		for _, r := range refs {
 			if r == "" {
@@ -390,7 +402,7 @@ func (a *App) findThread(ctx context.Context, in InboundMessage) (*Conversation,
 				break
 			}
 		}
-		if id == "" {
+		if id == "" && !in.Unverified {
 			// Fallback: "[#1042]" in the subject.
 			if i := strings.Index(in.Subject, "[#"); i >= 0 {
 				if j := strings.Index(in.Subject[i:], "]"); j > 2 {
@@ -408,7 +420,7 @@ func (a *App) findThread(ctx context.Context, in InboundMessage) (*Conversation,
 	// Chat channels: the contact's most recent conversation in this inbox
 	// continues unless it was resolved more than a day ago.
 	err := a.DB.Row(ctx, `SELECT id FROM conversations WHERE inbox_id = ? AND contact_id = ?
-		AND (status NOT IN ('resolved','closed') OR resolved_at > ?) ORDER BY last_message_at DESC LIMIT 1`,
+		AND (status NOT IN `+a.statusesIn(ctx, "resolved")+` OR resolved_at > ?) ORDER BY last_message_at DESC LIMIT 1`,
 		in.Inbox.ID, in.Contact.ID, time.Now().Add(-24*time.Hour).UnixMilli()).Scan(&id)
 	if err != nil {
 		return nil, ErrNotFound
@@ -422,13 +434,35 @@ func (a *App) ReceiveMessage(ctx context.Context, in InboundMessage) (*Conversat
 	if in.Contact.Blocked {
 		return nil, nil, Invalid("contact is blocked")
 	}
+	// One sender's messages are handled one at a time, so concurrent webhook
+	// deliveries can't open two conversations or slip past the dedupe.
+	defer a.inbound.Lock("conv\x00" + in.Inbox.ID + "\x00" + in.Contact.ID)()
 	if in.ExternalID != "" {
 		var dup string
 		if a.DB.Row(ctx, `SELECT m.id FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.inbox_id = ? AND m.external_id = ? LIMIT 1`,
 			in.Inbox.ID, in.ExternalID).Scan(&dup) == nil {
 			return nil, nil, nil // already have it (webhook retry)
 		}
+		// The key also holds across several instances sharing a database.
+		res, err := a.DB.X(ctx, `INSERT INTO inbound_seen (inbox_id, external_id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
+			in.Inbox.ID, in.ExternalID, db.Now())
+		if err != nil {
+			return nil, nil, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil, nil, nil
+		}
+		conv, msg, err := a.receive(ctx, in)
+		if err != nil {
+			// Let the channel's retry deliver it again.
+			_, _ = a.DB.X(context.WithoutCancel(ctx), `DELETE FROM inbound_seen WHERE inbox_id = ? AND external_id = ?`, in.Inbox.ID, in.ExternalID)
+		}
+		return conv, msg, err
 	}
+	return a.receive(ctx, in)
+}
+
+func (a *App) receive(ctx context.Context, in InboundMessage) (*Conversation, *Message, error) {
 	conv, err := a.findThread(ctx, in)
 	created := false
 	if errors.Is(err, ErrNotFound) {
@@ -463,7 +497,7 @@ func (a *App) appendIncoming(ctx context.Context, conv *Conversation, created bo
 	now := db.Now()
 	reopened := false
 	cat := a.statusCategory(ctx, conv.Status)
-	if cat == "resolved" || conv.Status == "snoozed" || conv.Status == "pending" {
+	if cat == "resolved" || cat == "pending" || conv.Status == "snoozed" {
 		reopened = cat == "resolved"
 		conv.Status = "open"
 		conv.SnoozedUntil = 0
@@ -480,7 +514,7 @@ func (a *App) appendIncoming(ctx context.Context, conv *Conversation, created bo
 	}
 	if reopened {
 		a.addActivity(ctx, conv, System, "Reopened by a new message from the customer")
-		a.applySLA(ctx, conv)
+		a.applySLA(ctx, conv, true)
 	}
 	conv, _ = a.getConv(ctx, conv.ID)
 
@@ -650,9 +684,27 @@ func (a *App) notifyMentions(ctx context.Context, u *User, conv *Conversation, m
 		if id == u.ID {
 			continue
 		}
+		// Only colleagues who can open the conversation hear about it: the
+		// notification carries the note text.
+		if !a.notifyIfVisible(ctx, id, conv, "mention", u.Name+" mentioned you in #"+strconv.FormatInt(conv.Number, 10), msg.Content) {
+			continue
+		}
 		_, _ = a.DB.X(ctx, `INSERT INTO conversation_participants (conversation_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, conv.ID, id)
-		a.Notify(ctx, id, "mention", u.Name+" mentioned you in #"+strconv.FormatInt(conv.Number, 10), msg.Content, conv.ID)
 	}
+}
+
+// notifyIfVisible notifies an active user about conv only when they are
+// allowed to see it, and reports whether it did.
+func (a *App) notifyIfVisible(ctx context.Context, userID string, conv *Conversation, kind, title, body string) bool {
+	if userID == "" {
+		return false
+	}
+	t, err := a.GetUser(ctx, userID)
+	if err != nil || t.Status != "active" || !t.CanSeeConversation(conv.TeamID, conv.AssigneeID) {
+		return false
+	}
+	a.Notify(ctx, userID, kind, title, body, conv.ID)
+	return true
 }
 
 // ---- updates ----
@@ -750,6 +802,9 @@ func (a *App) UpdateConversation(ctx context.Context, u *User, actor Actor, id s
 			assignee, err := a.GetUser(ctx, target)
 			if err != nil {
 				return nil, Invalid("That agent doesn't exist")
+			}
+			if assignee.Status != "active" {
+				return nil, Invalid("That agent's account is disabled")
 			}
 			set("assignee_id", target)
 			if u != nil && target == u.ID {
@@ -849,11 +904,11 @@ func (a *App) UpdateConversation(ctx context.Context, u *User, actor Actor, id s
 				a.onResolved(ctx, after)
 			}
 			if a.statusCategory(ctx, to) != "resolved" && a.statusCategory(ctx, before.Status) == "resolved" {
-				a.applySLA(ctx, after)
+				a.applySLA(ctx, after, true)
 			}
 		}
 		if _, ok := changes["priority"]; ok {
-			a.applySLA(ctx, after)
+			a.applySLA(ctx, after, false)
 		}
 		a.emit(ctx, "conversation.updated", after, nil, changes)
 	}
@@ -877,9 +932,11 @@ func (a *App) DeleteConversation(ctx context.Context, u *User, ip, id string) er
 	if !u.Can("conversations:delete") {
 		return ErrForbidden
 	}
+	files := a.attachmentFiles(ctx, `c.id = ?`, conv.ID)
 	if _, err := a.DB.X(ctx, `DELETE FROM conversations WHERE id = ?`, conv.ID); err != nil {
 		return err
 	}
+	a.removeFiles(files)
 	a.Audit(ctx, UserActor(u, ip), "conversation.deleted", "conversation", conv.ID, map[string]any{"number": conv.Number})
 	a.Hub.Publish(Event{Type: "conversation.deleted", Data: map[string]string{"id": conv.ID}, ConversationID: conv.ID,
 		TeamID: conv.TeamID, AssigneeID: conv.AssigneeID, AgentsOnly: true})
@@ -986,7 +1043,7 @@ func (a *App) autoResolveIdle(ctx context.Context) {
 		return
 	}
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
-	rows, err := a.DB.Q(ctx, `SELECT id FROM conversations WHERE status = 'pending' AND last_message_at < ? LIMIT 200`, cutoff)
+	rows, err := a.DB.Q(ctx, `SELECT id FROM conversations WHERE status IN `+a.statusesIn(ctx, "pending")+` AND last_message_at < ? LIMIT 200`, cutoff)
 	if err != nil {
 		return
 	}
@@ -1011,5 +1068,7 @@ func (a *App) runScheduler(ctx context.Context) {
 	_, _ = a.DB.X(ctx, `DELETE FROM sessions WHERE expires_at < ?`, db.Now())
 	_, _ = a.DB.X(ctx, `DELETE FROM portal_tokens WHERE expires_at < ?`, db.Now())
 	_, _ = a.DB.X(ctx, `DELETE FROM jobs WHERE status = 'failed' AND created_at < ?`, time.Now().Add(-14*24*time.Hour).UnixMilli())
+	_, _ = a.DB.X(ctx, `DELETE FROM inbound_seen WHERE created_at < ?`, time.Now().Add(-30*24*time.Hour).UnixMilli())
+	a.requeueStaleJobs(ctx)
 	a.cleanOrphanAttachments(ctx)
 }

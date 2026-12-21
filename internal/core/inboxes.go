@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -61,6 +62,7 @@ type EmailConfig struct {
 	SMTPSecurity string `json:"smtp_security"` // starttls, tls, none
 	Signature    string `json:"signature"`
 	LastUID      uint32 `json:"last_uid"`
+	UIDValidity  uint32 `json:"uid_validity"`
 }
 
 type WhatsAppConfig struct {
@@ -88,6 +90,7 @@ type TelegramConfig struct {
 	Mode          string `json:"mode"` // webhook or polling
 	WebhookSecret string `json:"webhook_secret"`
 	LastUpdateID  int64  `json:"last_update_id"`
+	LastUpdateAt  int64  `json:"last_update_at"`
 }
 
 type APIChannelConfig struct {
@@ -197,9 +200,24 @@ func (a *App) SaveInbox(ctx context.Context, actor Actor, in Inbox) (*Inbox, err
 				in.Config[k] = old.Config[k]
 			}
 		}
-		// Internal cursors are never edited from the UI.
-		for _, k := range []string{"last_uid", "last_update_id"} {
-			if v, ok := old.Config[k]; ok {
+		// Internal cursors are never edited from the UI, and they only carry
+		// over while the account stays the same: a new mailbox or bot starts
+		// from scratch instead of skipping everything below the old cursor.
+		same := func(keys ...string) bool {
+			for _, k := range keys {
+				if cfgString(in.Config[k]) != cfgString(old.Config[k]) {
+					return false
+				}
+			}
+			return true
+		}
+		cursors := map[string][]string{
+			"last_uid": {"imap_host", "imap_user", "imap_folder"}, "uid_validity": {"imap_host", "imap_user", "imap_folder"},
+			"last_update_id": {"bot_token"}, "last_update_at": {"bot_token"},
+		}
+		for k, keys := range cursors {
+			delete(in.Config, k)
+			if v, ok := old.Config[k]; ok && same(keys...) {
 				in.Config[k] = v
 			}
 		}
@@ -263,13 +281,29 @@ func (a *App) SaveInbox(ctx context.Context, actor Actor, in Inbox) (*Inbox, err
 	return a.PublicInbox(saved), nil
 }
 
+// cfgString compares config values loosely: a missing key equals "".
+func cfgString(v any) string {
+	if v == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+// updateInboxConfig stores one internal key (a poll cursor) on top of the
+// inbox's current config, so an admin's edit made during a poll survives.
 func (a *App) updateInboxConfig(ctx context.Context, i *Inbox, key string, value any) {
+	cur := i.Config
+	if fresh, err := a.GetInbox(ctx, i.ID); err == nil {
+		cur = fresh.Config
+	}
+	cur[key] = value
+	_, _ = a.DB.X(ctx, `UPDATE inboxes SET config = ? WHERE id = ?`, a.Seal([]byte(mustJSON(cur))), i.ID)
 	i.Config[key] = value
-	_, _ = a.DB.X(ctx, `UPDATE inboxes SET config = ? WHERE id = ?`, a.Seal([]byte(mustJSON(i.Config))), i.ID)
 	i.raw = json.RawMessage(mustJSON(i.Config))
 }
 
 func (a *App) DeleteInbox(ctx context.Context, actor Actor, id string) error {
+	files := a.attachmentFiles(ctx, `c.inbox_id = ?`, id)
 	res, err := a.DB.X(ctx, `DELETE FROM inboxes WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -277,6 +311,7 @@ func (a *App) DeleteInbox(ctx context.Context, actor Actor, id string) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
+	a.removeFiles(files)
 	a.Audit(ctx, actor, "inbox.deleted", "inbox", id, nil)
 	return nil
 }

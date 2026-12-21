@@ -110,9 +110,9 @@ func (a *App) Report(ctx context.Context, f ReportFilter) (*Report, error) {
 	w, args = inRange("c.resolved_at")
 	_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM conversations c WHERE c.resolved_at > 0`+w, args...).Scan(&r.Resolved)
 	_ = a.DB.Row(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN c.status = 'open' THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN c.status = 'pending' THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN c.status IN ('open','pending') AND c.assignee_id IS NULL THEN 1 ELSE 0 END),0)
+		COALESCE(SUM(CASE WHEN c.status IN `+a.statusesIn(ctx, "open")+` THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN c.status IN `+a.statusesIn(ctx, "pending")+` THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN c.status IN `+a.statusesIn(ctx, "open", "pending")+` AND c.assignee_id IS NULL THEN 1 ELSE 0 END),0)
 		FROM conversations c WHERE 1=1`+scope, sargs...).Scan(&r.OpenNow, &r.PendingNow, &r.UnassignedNow)
 
 	// Response and resolution times.
@@ -287,7 +287,7 @@ func (a *App) Report(ctx context.Context, f ReportFilter) (*Report, error) {
 		if s.CSATCount > 0 {
 			s.CSATAvg = sum / float64(s.CSATCount)
 		}
-		_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM conversations c WHERE c.assignee_id = ? AND c.status IN ('open','pending')`+scope,
+		_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM conversations c WHERE c.assignee_id = ? AND c.status IN `+a.statusesIn(ctx, "open", "pending")+scope,
 			append([]any{u.ID}, sargs...)...).Scan(&s.OpenNow)
 		s.MedianFirstMins = percentile(agentFirst[u.ID], 0.5)
 		r.Agents = append(r.Agents, s)

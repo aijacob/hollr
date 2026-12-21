@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/aijacob/hollr/internal/core"
@@ -78,13 +79,25 @@ func (s *Server) agentWS(w http.ResponseWriter, r *http.Request) {
 	defer s.app.Hub.Publish(core.Event{Type: "agent.presence", Data: map[string]any{"id": u.ID, "online": false}})
 
 	ctx := context.WithoutCancel(r.Context())
+	var cur atomic.Pointer[core.User]
+	cur.Store(u)
 	// A disabled agent, a revoked key or a signed-out session loses the live
-	// feed within one ping instead of keeping it until the tab closes.
-	alive := func() bool { return s.stillAuthorized(ctx, r, u.ID) }
+	// feed within one ping instead of keeping it until the tab closes, and a
+	// changed role or team applies from the next ping.
+	alive := func() bool {
+		fresh := s.reauthorize(ctx, r, u.ID)
+		if fresh == nil {
+			return false
+		}
+		cur.Store(fresh)
+		s.app.Hub.SetUser(sub, fresh)
+		return true
+	}
 	s.pump(r.Context(), c, sub, alive, func(m wsIn) {
 		if m.ConversationID == "" {
 			return
 		}
+		u := cur.Load()
 		conv, err := s.app.GetConversation(ctx, u, m.ConversationID)
 		if err != nil {
 			return

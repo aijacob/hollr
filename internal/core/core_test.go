@@ -2,8 +2,10 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +14,26 @@ import (
 func testApp(t *testing.T) *App {
 	t.Helper()
 	dir := t.TempDir()
-	a, err := New(context.Background(), Config{DataDir: dir, Addr: ":0"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// Each test starts with fresh sign-in throttling, also under -count=N.
+	loginLimiter.mu.Lock()
+	loginLimiter.hits = map[string][]time.Time{}
+	loginLimiter.mu.Unlock()
+	cfg := Config{DataDir: dir, Addr: ":0"}
+	// HOLLR_TEST_PG=postgres://user@host:port runs the suite on Postgres,
+	// with a fresh database per test.
+	if base := os.Getenv("HOLLR_TEST_PG"); base != "" {
+		name := "t_" + strings.ToLower(randToken(6))
+		adm, err := sql.Open("pgx", base+"/postgres?sslmode=disable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adm.Exec("CREATE DATABASE " + name); err != nil {
+			t.Fatal(err)
+		}
+		adm.Close()
+		cfg.DatabaseURL = base + "/" + name + "?sslmode=disable"
+	}
+	a, err := New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

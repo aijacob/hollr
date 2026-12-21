@@ -128,8 +128,9 @@ func decode(r *http.Request, v any) error {
 	return nil
 }
 
+// qint reads a non-negative integer query parameter (limits, offsets).
 func qint(r *http.Request, k string, def int) int {
-	if v, err := strconv.Atoi(r.URL.Query().Get(k)); err == nil {
+	if v, err := strconv.Atoi(r.URL.Query().Get(k)); err == nil && v >= 0 {
 		return v
 	}
 	return def
@@ -202,6 +203,18 @@ func sameOrigin(r *http.Request) bool {
 	return strings.EqualFold(u.Host, host)
 }
 
+// sessionOnly keeps account-security actions (two-factor, minting API keys)
+// to a signed-in browser, so a leaked API key can't entrench itself.
+func sessionOnly(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Sign in to the app to do this; API keys can't"})
+			return
+		}
+		h(w, r)
+	}
+}
+
 // auth resolves the user from an API key or session cookie and checks perm.
 func (s *Server) auth(perm string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -233,9 +246,10 @@ func (s *Server) auth(perm string, h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// stillAuthorized re-checks the credentials a long-lived request (a
-// WebSocket) arrived with.
-func (s *Server) stillAuthorized(ctx context.Context, r *http.Request, userID string) bool {
+// reauthorize re-checks the credentials a long-lived request (a WebSocket)
+// arrived with and reloads the user behind them, or returns nil when they no
+// longer belong to userID.
+func (s *Server) reauthorize(ctx context.Context, r *http.Request, userID string) *core.User {
 	var u *core.User
 	var err error
 	if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
@@ -243,9 +257,12 @@ func (s *Server) stillAuthorized(ctx context.Context, r *http.Request, userID st
 	} else if c, cerr := r.Cookie(sessionCookie); cerr == nil {
 		u, _, err = s.app.SessionUser(ctx, c.Value, false)
 	} else {
-		return false
+		return nil
 	}
-	return err == nil && u.ID == userID
+	if err != nil || u == nil || u.ID != userID {
+		return nil
+	}
+	return u
 }
 
 // ---- public rate limiting ----

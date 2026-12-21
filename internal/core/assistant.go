@@ -91,17 +91,30 @@ func (a *App) assistantTools(ctx context.Context, conv *Conversation, forCustome
 			func(ctx context.Context, args json.RawMessage) (string, error) {
 				var p struct{ Name, Email, Phone string }
 				_ = json.Unmarshal(args, &p)
+				// The customer is unverified: fill gaps, never replace an
+				// address or number we already have (that would redirect
+				// someone else's mail or lookups to whoever is chatting).
+				cur, err := a.GetContact(ctx, conv.Contact.ID)
+				if err != nil {
+					return "", err
+				}
 				in := ContactInput{}
-				if p.Name != "" {
+				if p.Name != "" && cur.Name == "" {
 					in.Name = &p.Name
 				}
 				if p.Email != "" {
 					if !validEmail(strings.ToLower(p.Email)) {
 						return "That email address looks invalid; ask the customer to check it.", nil
 					}
+					if cur.Email != "" && !strings.EqualFold(cur.Email, p.Email) {
+						return "This customer already has an email address on file; an agent can change it.", nil
+					}
 					in.Email = &p.Email
 				}
 				if p.Phone != "" {
+					if cur.Phone != "" && normPhone(cur.Phone) != normPhone(p.Phone) {
+						return "This customer already has a phone number on file; an agent can change it.", nil
+					}
 					in.Phone = &p.Phone
 				}
 				if _, err := a.UpdateContact(ctx, Actor{Type: "bot", Name: "AI assistant"}, conv.Contact.ID, in); err != nil {
