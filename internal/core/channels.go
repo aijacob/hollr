@@ -86,9 +86,9 @@ func (a *App) fetchToAttachment(ctx context.Context, url, filename, mimeType str
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := a.HTTP.Do(req)
+	resp, err := a.Media.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, blockedErr(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
@@ -351,13 +351,17 @@ func (c *apiChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation,
 	mac := hmac.New(sha256.New, []byte(cfg.Secret))
 	mac.Write([]byte(body))
 	req.Header.Set("X-Hollr-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-	resp, err := c.a.HTTP.Do(req)
+	resp, err := c.a.Outbound.Do(req)
 	if err != nil {
-		return "", err
+		return "", blockedErr(err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 500 {
 		return "", fmt.Errorf("callback returned %d", resp.StatusCode)
+	}
+	if resp.StatusCode >= 300 {
+		// Redirects aren't followed: a callback that moves must be updated.
+		return "", PermanentError{fmt.Sprintf("callback returned %d (redirects aren't followed)", resp.StatusCode)}
 	}
 	if resp.StatusCode >= 400 {
 		return "", PermanentError{fmt.Sprintf("callback returned %d", resp.StatusCode)}

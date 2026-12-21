@@ -177,6 +177,11 @@ func (a *App) runHTTPAction(ctx context.Context, act AIAction, args json.RawMess
 		u = strings.ReplaceAll(u, "{{contact.email}}", url.QueryEscape(contact.Email))
 		u = strings.ReplaceAll(u, "{{contact.phone}}", url.QueryEscape(contact.Phone))
 	}
+	// Placeholders are only substituted after the address was validated, so
+	// check the final URL again before calling it.
+	if err := a.CheckOutboundURL(u, "The action URL"); err != nil {
+		return "", err
+	}
 	method := strings.ToUpper(act.Method)
 	if method == "" {
 		method = http.MethodPost
@@ -201,9 +206,9 @@ func (a *App) runHTTPAction(ctx context.Context, act AIAction, args json.RawMess
 	for k, v := range act.Headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := a.HTTP.Do(req)
+	resp, err := a.Outbound.Do(req)
 	if err != nil {
-		return "", err
+		return "", blockedErr(err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))

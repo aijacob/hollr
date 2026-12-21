@@ -221,6 +221,11 @@ func (a *App) SaveInbox(ctx context.Context, actor Actor, in Inbox) (*Inbox, err
 		if s, _ := in.Config["secret"].(string); s == "" {
 			in.Config["secret"] = randToken(20)
 		}
+		if cb, _ := in.Config["callback_url"].(string); strings.TrimSpace(cb) != "" {
+			if err := a.CheckOutboundURL(cb, "The callback URL"); err != nil {
+				return nil, err
+			}
+		}
 	}
 	sealed := a.Seal([]byte(mustJSON(in.Config)))
 	var team any

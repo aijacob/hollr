@@ -34,6 +34,11 @@ type Config struct {
 	BaseURL     string // public URL, used in links, webhooks and emails
 	Secret      string // optional; generated into DataDir when empty
 	Dev         bool
+
+	// AllowPrivateURLs lets callbacks, webhooks and AI actions reach
+	// loopback and private (LAN) addresses, and plain http://. Cloud
+	// metadata and link-local addresses stay blocked either way.
+	AllowPrivateURLs bool
 }
 
 type App struct {
@@ -41,7 +46,13 @@ type App struct {
 	DB   *db.DB
 	Log  *slog.Logger
 	Hub  *Hub
-	HTTP *http.Client
+	HTTP *http.Client // AI providers, MCP servers and channel APIs
+
+	// Outbound calls addresses people configure (API callbacks, webhooks,
+	// AI actions); Media downloads attachments named in channel payloads.
+	// Both refuse internal addresses at dial time.
+	Outbound *http.Client
+	Media    *http.Client
 
 	key      []byte
 	channels map[string]Channel
@@ -95,10 +106,10 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		DB:       d,
 		Log:      log,
 		Hub:      NewHub(),
-		HTTP:     &http.Client{Timeout: 45 * time.Second},
 		settings: map[string]json.RawMessage{},
 		stop:     make(chan struct{}),
 	}
+	a.HTTP, a.Outbound, a.Media = newHTTPClients(cfg.AllowPrivateURLs)
 	if err := a.loadKey(); err != nil {
 		return nil, err
 	}
