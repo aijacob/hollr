@@ -148,9 +148,9 @@ func (a *App) jobWebhook(ctx context.Context, payload json.RawMessage) error {
 		mac.Write([]byte(body))
 		req.Header.Set("X-Hollr-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
-	resp, err := a.HTTP.Do(req)
+	resp, err := a.Outbound.Do(req)
 	if err != nil {
-		return err
+		return blockedErr(err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 500 || resp.StatusCode == 429 {

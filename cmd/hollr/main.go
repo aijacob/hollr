@@ -41,6 +41,8 @@ func main() {
 	fs.StringVar(&cfg.BaseURL, "url", env("HOLLR_URL", ""), "public URL, e.g. https://support.example.com")
 	fs.StringVar(&cfg.Secret, "secret", env("HOLLR_SECRET", ""), "encryption secret (default: generated into <data>/secret.key)")
 	debug := fs.Bool("debug", env("HOLLR_DEBUG", "") != "", "verbose logs")
+	fs.BoolVar(&cfg.AllowPrivateURLs, "allow-private-urls", env("HOLLR_ALLOW_PRIVATE_URLS", "") != "",
+		"let callbacks, webhooks and AI actions reach loopback/LAN addresses and plain http (metadata stays blocked)")
 
 	args := os.Args[1:]
 	cmd := ""

@@ -99,7 +99,7 @@ func (a *App) SaveConfig(ctx context.Context, actor Actor, c ConfigItem) (*Confi
 	if !json.Valid(c.Data) {
 		return nil, Invalid("Invalid configuration data")
 	}
-	if err := validateConfig(c); err != nil {
+	if err := a.validateConfig(c); err != nil {
 		return nil, err
 	}
 	stored := string(c.Data)
@@ -137,19 +137,19 @@ func (a *App) DeleteConfig(ctx context.Context, actor Actor, kind, id string) er
 	return nil
 }
 
-func validateConfig(c ConfigItem) error {
+func (a *App) validateConfig(c ConfigItem) error {
 	switch c.Kind {
 	case "webhook":
 		var w Webhook
 		_ = json.Unmarshal(c.Data, &w)
-		if !strings.HasPrefix(w.URL, "https://") && !strings.HasPrefix(w.URL, "http://") {
-			return Invalid("Webhook URL must start with https://")
+		if err := a.CheckOutboundURL(w.URL, "The webhook URL"); err != nil {
+			return err
 		}
 	case "ai_action":
 		var x AIAction
 		_ = json.Unmarshal(c.Data, &x)
-		if !strings.HasPrefix(x.URL, "https://") && !strings.HasPrefix(x.URL, "http://") {
-			return Invalid("Action URL must start with https://")
+		if err := a.CheckOutboundURL(x.URL, "The action URL"); err != nil {
+			return err
 		}
 		if strings.TrimSpace(x.Description) == "" {
 			return Invalid("Describe what the action does, so the AI knows when to use it")

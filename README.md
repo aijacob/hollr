@@ -156,6 +156,7 @@ Every option is a flag or an environment variable.
 | `-db` | `HOLLR_DATABASE_URL` | `<data>/hollr.db` | SQLite path or `postgres://` URL |
 | `-url` | `HOLLR_URL` | | Public URL, needed for webhooks and links |
 | `-secret` | `HOLLR_SECRET` | generated | Key that encrypts stored credentials. Keep it stable. |
+| `-allow-private-urls` | `HOLLR_ALLOW_PRIVATE_URLS` | off | Let API callbacks, webhooks and AI actions reach LAN or localhost addresses over http. Cloud metadata addresses stay blocked. |
 
 Run Hollr behind Caddy, Nginx or Traefik for HTTPS, and forward WebSocket upgrades for `/api/ws` and `/api/widget/*/ws`. If you forget the admin password:
 
@@ -194,7 +195,7 @@ Create a key in **Settings → Profile and security** and send it as `Authorizat
 | `POST /api/uploads` | Upload an attachment (multipart field `file`) |
 | `GET /api/reports?from=&to=` | Reporting data |
 
-**Webhooks** (Settings → Webhooks) send `conversation.created`, `conversation.updated`, `message.created` and `csat.submitted`, signed with `X-Hollr-Signature: sha256=<HMAC of the body>`.
+**Webhooks** (Settings → Webhooks) go to public https:// addresses only, without following redirects (see `-allow-private-urls` to reach your own network). They send `conversation.created`, `conversation.updated`, `message.created` and `csat.submitted`, signed with `X-Hollr-Signature: sha256=<HMAC of the body>`.
 
 ## Security
 

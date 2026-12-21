@@ -446,6 +446,9 @@ func (a *App) ssoProvider(id string) (*SSOProvider, error) {
 }
 
 func (a *App) oauthConfig(ctx context.Context, p *SSOProvider) (*oauth2.Config, *oidc.Provider, error) {
+	// Discovery, token exchange and key fetches use the guarded client, so a
+	// provider address can't be pointed at cloud metadata.
+	ctx = oidc.ClientContext(ctx, a.HTTP)
 	op, err := oidc.NewProvider(ctx, p.Issuer)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sso discovery: %w", err)
@@ -482,7 +485,7 @@ func (a *App) SSOFinish(ctx context.Context, id, code, ip, ua string) (*LoginRes
 	if err != nil {
 		return nil, err
 	}
-	tok, err := cfg.Exchange(ctx, code)
+	tok, err := cfg.Exchange(context.WithValue(ctx, oauth2.HTTPClient, a.HTTP), code)
 	if err != nil {
 		return nil, fmt.Errorf("sso exchange: %w", err)
 	}
