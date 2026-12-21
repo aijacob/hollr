@@ -307,10 +307,41 @@ CREATE TABLE portal_tokens (
 `,
 	// 2: remember the last accepted TOTP step so a code can't be replayed.
 	`ALTER TABLE users ADD COLUMN totp_last_step BIGINT NOT NULL DEFAULT 0;`,
+	// 3: race-free conversation numbers, inbound dedupe, job leases and the
+	// SLA clock's start (reset when a conversation reopens).
+	`
+CREATE TABLE counters (
+	name TEXT PRIMARY KEY,
+	n BIGINT NOT NULL
+);
+INSERT INTO counters (name, n) SELECT 'conversation', COALESCE(MAX(number), 1000) FROM conversations;
+CREATE TABLE inbound_seen (
+	inbox_id TEXT NOT NULL,
+	external_id TEXT NOT NULL,
+	created_at BIGINT NOT NULL,
+	PRIMARY KEY (inbox_id, external_id)
+);
+CREATE INDEX idx_inbound_seen_age ON inbound_seen(created_at);
+ALTER TABLE jobs ADD COLUMN claimed_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN sla_started_at BIGINT NOT NULL DEFAULT 0;
+`,
 }
 
 // Migrate applies any migration that has not run yet.
 func (d *DB) Migrate(ctx context.Context) error {
+	if d.Driver == "postgres" {
+		// Two instances starting together must not both migrate. The lock
+		// is per session, so hold one connection for the whole run.
+		conn, err := d.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(7240114)`); err != nil {
+			return err
+		}
+		defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(7240114)`) }()
+	}
 	if _, err := d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
 		return err
 	}

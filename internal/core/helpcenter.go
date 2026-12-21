@@ -164,8 +164,8 @@ func (a *App) ListArticles(ctx context.Context, f ArticleFilter) ([]*Article, er
 		args = append(args, f.Status)
 	}
 	if s := strings.TrimSpace(f.Query); s != "" {
-		like := "%" + s + "%"
-		q += ` AND (title ` + a.DB.Like() + ` ? OR body ` + a.DB.Like() + ` ?)`
+		like := db.Contains(s)
+		q += ` AND (` + a.DB.Like("title") + ` OR ` + a.DB.Like("body") + `)`
 		args = append(args, like, like)
 	}
 	rows, err := a.DB.Q(ctx, q+` ORDER BY position, title`, args...)

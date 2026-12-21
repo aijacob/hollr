@@ -81,7 +81,7 @@ func (a *App) GetContact(ctx context.Context, id string) (*Contact, error) {
 		}
 		c.Identities = append(c.Identities, i)
 	}
-	_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM conversations WHERE contact_id = ? AND status NOT IN ('resolved','closed')`, id).Scan(&c.OpenCount)
+	_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM conversations WHERE contact_id = ? AND status NOT IN `+a.statusesIn(ctx, "resolved"), id).Scan(&c.OpenCount)
 	return c, rows.Err()
 }
 
@@ -95,8 +95,8 @@ func (a *App) ListContacts(ctx context.Context, f ContactFilter) ([]*Contact, in
 	where := ` WHERE merged_into = ''`
 	var args []any
 	if q := strings.TrimSpace(f.Query); q != "" {
-		like := "%" + q + "%"
-		where += ` AND (name ` + a.DB.Like() + ` ? OR email ` + a.DB.Like() + ` ? OR phone ` + a.DB.Like() + ` ?)`
+		like := db.Contains(q)
+		where += ` AND (` + a.DB.Like("name") + ` OR ` + a.DB.Like("email") + ` OR ` + a.DB.Like("phone") + `)`
 		args = append(args, like, like, like)
 	}
 	var total int
@@ -150,6 +150,9 @@ func (a *App) CreateContact(ctx context.Context, actor Actor, in ContactInput) (
 	if c.Email != "" && !validEmail(c.Email) {
 		return nil, Invalid("Enter a valid email address")
 	}
+	if !validAvatar(c.Avatar) {
+		c.Avatar = "" // channel profile pictures that aren't https are skipped
+	}
 	now := db.Now()
 	_, err := a.DB.X(ctx, `INSERT INTO contacts (id, name, email, phone, avatar, language, attributes, notes, blocked, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, c.ID, c.Name, c.Email, c.Phone, c.Avatar, c.Language, mustJSON(c.Attributes),
@@ -165,10 +168,10 @@ func (a *App) CreateContact(ctx context.Context, actor Actor, in ContactInput) (
 
 func applyContactInput(c *Contact, in ContactInput) {
 	if in.Name != nil {
-		c.Name = strings.TrimSpace(*in.Name)
+		c.Name = cleanText(strings.TrimSpace(*in.Name))
 	}
 	if in.Email != nil {
-		c.Email = strings.ToLower(strings.TrimSpace(*in.Email))
+		c.Email = cleanText(strings.ToLower(strings.TrimSpace(*in.Email)))
 	}
 	if in.Phone != nil {
 		c.Phone = normPhone(*in.Phone)
@@ -180,7 +183,7 @@ func applyContactInput(c *Contact, in ContactInput) {
 		c.Language = *in.Language
 	}
 	if in.Notes != nil {
-		c.Notes = *in.Notes
+		c.Notes = cleanText(*in.Notes)
 	}
 	if in.Blocked != nil {
 		c.Blocked = *in.Blocked
@@ -199,14 +202,30 @@ func (a *App) UpdateContact(ctx context.Context, actor Actor, id string, in Cont
 	if err != nil {
 		return nil, err
 	}
+	oldEmail := c.Email
+	if !validAvatar(c.Avatar) {
+		c.Avatar = "" // an older, now-disallowed value doesn't block other edits
+	}
 	applyContactInput(c, in)
 	if c.Email != "" && !validEmail(c.Email) {
 		return nil, Invalid("Enter a valid email address")
+	}
+	if !validAvatar(c.Avatar) {
+		if actor.Type != "user" && actor.Type != "api" {
+			c.Avatar = ""
+		} else {
+			return nil, Invalid("The avatar must be an https:// image address")
+		}
 	}
 	_, err = a.DB.X(ctx, `UPDATE contacts SET name=?, email=?, phone=?, avatar=?, language=?, attributes=?, notes=?, blocked=?, updated_at=? WHERE id=?`,
 		c.Name, c.Email, c.Phone, c.Avatar, c.Language, mustJSON(c.Attributes), c.Notes, b2i(c.Blocked), db.Now(), id)
 	if err != nil {
 		return nil, err
+	}
+	if !strings.EqualFold(oldEmail, c.Email) {
+		// Portal sign-ins were proven against the old address; they must not
+		// carry over to whoever owns the new one.
+		_, _ = a.DB.X(ctx, `DELETE FROM portal_tokens WHERE contact_id = ?`, id)
 	}
 	if actor.Type == "user" || actor.Type == "api" {
 		a.Audit(ctx, actor, "contact.updated", "contact", id, nil)
@@ -215,7 +234,32 @@ func (a *App) UpdateContact(ctx context.Context, actor Actor, id string, in Cont
 	return a.GetContact(ctx, id)
 }
 
+// validAvatar accepts an https image URL or one of our own files.
+func validAvatar(s string) bool {
+	return s == "" || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "/files/")
+}
+
+// SeesAllConversationsOf reports whether u can see every conversation of the
+// contact. Changing how a contact is reached (email, phone) or merging it
+// steers that contact's portal access and future messages, so agents with a
+// narrower view may not do it.
+func (a *App) SeesAllConversationsOf(ctx context.Context, u *User, contactID string) (bool, error) {
+	if u == nil || u.Can("conversations:read_all") {
+		return true, nil
+	}
+	_, all, err := a.ListConversations(ctx, nil, ConvFilter{ContactID: contactID, Limit: 1})
+	if err != nil {
+		return false, err
+	}
+	_, mine, err := a.ListConversations(ctx, u, ConvFilter{ContactID: contactID, Limit: 1})
+	if err != nil {
+		return false, err
+	}
+	return all == mine, nil
+}
+
 func (a *App) DeleteContact(ctx context.Context, actor Actor, id string) error {
+	files := a.attachmentFiles(ctx, `c.contact_id = ?`, id)
 	res, err := a.DB.X(ctx, `DELETE FROM contacts WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -223,6 +267,7 @@ func (a *App) DeleteContact(ctx context.Context, actor Actor, id string) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
+	a.removeFiles(files)
 	a.Audit(ctx, actor, "contact.deleted", "contact", id, nil)
 	return nil
 }
@@ -232,10 +277,18 @@ func (a *App) DeleteContact(ctx context.Context, actor Actor, id string) error {
 // contact, so one customer who writes on WhatsApp and by email stays one
 // record.
 func (a *App) ResolveContact(ctx context.Context, channel, externalID string, hint ContactInput) (*Contact, error) {
+	return a.resolveContact(ctx, channel, externalID, hint, true)
+}
+
+// resolveContact is ResolveContact; with link false a new identity never
+// joins an existing contact by email or phone, for senders whose identity is
+// vouched for but whose stated email and phone are not.
+func (a *App) resolveContact(ctx context.Context, channel, externalID string, hint ContactInput, link bool) (*Contact, error) {
 	externalID = strings.TrimSpace(externalID)
 	if externalID == "" {
 		return nil, Invalid("missing sender id")
 	}
+	defer a.inbound.Lock("id\x00" + channel + "\x00" + externalID)()
 	var cid string
 	err := a.DB.Row(ctx, `SELECT contact_id FROM contact_identities WHERE channel = ? AND external_id = ?`, channel, externalID).Scan(&cid)
 	if err == nil {
@@ -260,12 +313,19 @@ func (a *App) ResolveContact(ctx context.Context, channel, externalID string, hi
 		return nil, err
 	}
 
+	// Link to an existing contact by email or phone, but never to one known
+	// only from website chat: a visitor (or a signed-in site user, whose
+	// email isn't part of the signature) can type any address there, and must
+	// not capture the real owner's later messages.
+	const linkable = ` AND merged_into = '' AND (
+		NOT EXISTS (SELECT 1 FROM contact_identities i WHERE i.contact_id = contacts.id AND i.channel IN ('livechat', 'livechat_user'))
+		OR EXISTS (SELECT 1 FROM contact_identities i WHERE i.contact_id = contacts.id AND i.channel NOT IN ('livechat', 'livechat_user')))`
 	var existing string
-	if hint.Email != nil && *hint.Email != "" {
-		_ = a.DB.Row(ctx, `SELECT id FROM contacts WHERE email = ? AND merged_into = '' LIMIT 1`, strings.ToLower(*hint.Email)).Scan(&existing)
+	if link && hint.Email != nil && *hint.Email != "" {
+		_ = a.DB.Row(ctx, `SELECT id FROM contacts WHERE email = ?`+linkable+` ORDER BY created_at LIMIT 1`, strings.ToLower(*hint.Email)).Scan(&existing)
 	}
-	if existing == "" && hint.Phone != nil && normPhone(*hint.Phone) != "" {
-		_ = a.DB.Row(ctx, `SELECT id FROM contacts WHERE phone = ? AND merged_into = '' LIMIT 1`, normPhone(*hint.Phone)).Scan(&existing)
+	if link && existing == "" && hint.Phone != nil && normPhone(*hint.Phone) != "" {
+		_ = a.DB.Row(ctx, `SELECT id FROM contacts WHERE phone = ?`+linkable+` ORDER BY created_at LIMIT 1`, normPhone(*hint.Phone)).Scan(&existing)
 	}
 	var c *Contact
 	if existing != "" {
@@ -276,10 +336,21 @@ func (a *App) ResolveContact(ctx context.Context, channel, externalID string, hi
 	if err != nil {
 		return nil, err
 	}
-	_, err = a.DB.X(ctx, `INSERT INTO contact_identities (id, contact_id, channel, external_id, created_at) VALUES (?, ?, ?, ?, ?)
+	res, err := a.DB.X(ctx, `INSERT INTO contact_identities (id, contact_id, channel, external_id, created_at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (channel, external_id) DO NOTHING`, db.NewID(), c.ID, channel, externalID, db.Now())
 	if err != nil {
 		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// Another instance registered this sender first: use its contact and
+		// drop the one we just made.
+		if existing == "" {
+			_, _ = a.DB.X(ctx, `DELETE FROM contacts WHERE id = ?`, c.ID)
+		}
+		if err := a.DB.Row(ctx, `SELECT contact_id FROM contact_identities WHERE channel = ? AND external_id = ?`, channel, externalID).Scan(&cid); err != nil {
+			return nil, err
+		}
+		return a.GetContact(ctx, cid)
 	}
 	return a.GetContact(ctx, c.ID)
 }
@@ -332,13 +403,30 @@ func (a *App) MergeContacts(ctx context.Context, actor Actor, targetID, sourceID
 		t.Notes = strings.TrimSpace(t.Notes + "\n\n" + s.Notes)
 	}
 	err = a.DB.Tx(ctx, func(tx *db.Tx) error {
+		// Lock both rows, then make sure neither was merged away meanwhile;
+		// merging X into Y and Y into X at once would otherwise hide both.
+		if _, err := tx.X(ctx, `UPDATE contacts SET updated_at = updated_at WHERE id IN (?, ?)`, t.ID, s.ID); err != nil {
+			return err
+		}
+		var tm, sm string
+		if err := tx.Row(ctx, `SELECT merged_into FROM contacts WHERE id = ?`, t.ID).Scan(&tm); err != nil {
+			return ErrNotFound
+		}
+		if err := tx.Row(ctx, `SELECT merged_into FROM contacts WHERE id = ?`, s.ID).Scan(&sm); err != nil {
+			return ErrNotFound
+		}
+		if tm != "" || sm != "" {
+			return Invalid("One of these contacts was already merged into another")
+		}
 		if _, err := tx.X(ctx, `UPDATE conversations SET contact_id = ? WHERE contact_id = ?`, t.ID, s.ID); err != nil {
 			return err
 		}
 		if _, err := tx.X(ctx, `UPDATE contact_identities SET contact_id = ? WHERE contact_id = ?`, t.ID, s.ID); err != nil {
 			return err
 		}
-		if _, err := tx.X(ctx, `UPDATE portal_tokens SET contact_id = ? WHERE contact_id = ?`, t.ID, s.ID); err != nil {
+		// Portal sign-ins belonged to the source's address; they end here
+		// rather than opening the merged history.
+		if _, err := tx.X(ctx, `DELETE FROM portal_tokens WHERE contact_id = ?`, s.ID); err != nil {
 			return err
 		}
 		// Free the source's email/phone so lookups land on the target.

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/aijacob/hollr/internal/db"
@@ -162,6 +164,13 @@ func (a *App) validateConfig(c ConfigItem) error {
 		default:
 			return Invalid("Pick whether this status counts as open, pending or resolved")
 		}
+		if !statusSlugRe.MatchString(s.Slug) {
+			return Invalid("Status keys use lower-case letters, digits and dashes")
+		}
+		switch s.Slug {
+		case "open", "pending", "snoozed", "resolved", "closed":
+			return Invalid("%q is a built-in status", s.Slug)
+		}
 	case "attribute":
 		var at AttributeDef
 		_ = json.Unmarshal(c.Data, &at)
@@ -219,6 +228,30 @@ type AttributeDef struct {
 	Type      string   `json:"type"` // text, number, date, boolean, select, link
 	Options   []string `json:"options"`
 	AppliesTo string   `json:"applies_to"` // contact or conversation
+}
+
+var statusSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
+
+// statusesIn returns an SQL list literal, such as ('open','pending','vendor'),
+// of every status whose category is one of cats: the built-in ones plus the
+// custom statuses filed under them. Slugs are validated on save and again
+// here, so they are safe to inline.
+func (a *App) statusesIn(ctx context.Context, cats ...string) string {
+	var slugs []string
+	for _, c := range cats {
+		switch c {
+		case "open", "pending", "snoozed":
+			slugs = append(slugs, c)
+		case "resolved":
+			slugs = append(slugs, "resolved", "closed")
+		}
+	}
+	for _, st := range typedConfig[CustomStatus](a, ctx, "status") {
+		if slices.Contains(cats, st.Data.Category) && statusSlugRe.MatchString(st.Data.Slug) {
+			slugs = append(slugs, st.Data.Slug)
+		}
+	}
+	return "('" + strings.Join(slugs, "','") + "')"
 }
 
 // statusCategory maps a status (built-in or custom) to its behaviour.

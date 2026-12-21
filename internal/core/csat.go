@@ -27,6 +27,13 @@ func (a *App) jobCSAT(ctx context.Context, payload json.RawMessage) error {
 	if err != nil || a.statusCategory(ctx, conv.Status) != "resolved" {
 		return nil // reopened before the survey went out
 	}
+	// Resolving, reopening and resolving again queues a job each time; one
+	// survey a day is enough.
+	var sent int
+	_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM csat WHERE conversation_id = ? AND created_at > ?`, conv.ID, time.Now().Add(-24*time.Hour).UnixMilli()).Scan(&sent)
+	if sent > 0 {
+		return nil
+	}
 	token := randToken(16)
 	if _, err := a.DB.X(ctx, `INSERT INTO csat (id, conversation_id, token, agent_id, created_at) VALUES (?, ?, ?, ?, ?)`,
 		db.NewID(), conv.ID, token, conv.AssigneeID, db.Now()); err != nil {
@@ -83,8 +90,13 @@ func (a *App) SubmitCSAT(ctx context.Context, token string, rating int, comment 
 	if time.Since(time.UnixMilli(created)) > 30*24*time.Hour {
 		return Invalid("This survey has expired")
 	}
-	if _, err := a.DB.X(ctx, `UPDATE csat SET rating = ?, comment = ?, responded_at = ? WHERE token = ?`, rating, truncate(comment, 2000), db.Now(), token); err != nil {
+	res, err := a.DB.X(ctx, `UPDATE csat SET rating = ?, comment = ?, responded_at = ? WHERE token = ? AND responded_at = 0`,
+		rating, truncate(comment, 2000), db.Now(), token)
+	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Invalid("Thanks, we already have your rating")
 	}
 	if conv, err := a.getConv(ctx, convID); err == nil {
 		stars := strings.Repeat("★", rating) + strings.Repeat("☆", 5-rating)
@@ -111,8 +123,9 @@ func (a *App) queueWebhooks(ctx context.Context, event string, data map[string]a
 		if len(h.Data.Events) > 0 && !slices.Contains(h.Data.Events, event) {
 			continue
 		}
-		// Notes and activity stay internal unless a hook opts into everything.
-		if m, ok := data["message"].(*Message); ok && (m.Kind == "activity") {
+		// Activity lines stay internal. Private notes are sent with kind
+		// "note" so integrations can keep or drop them.
+		if m, ok := data["message"].(*Message); ok && m.Kind == "activity" {
 			continue
 		}
 		a.Enqueue(ctx, "webhook", map[string]any{"webhook_id": h.Item.ID, "event": event, "data": data, "at": time.Now().UTC()}, 0)

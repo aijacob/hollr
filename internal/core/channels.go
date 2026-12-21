@@ -237,7 +237,7 @@ func (a *App) StartWidgetSession(ctx context.Context, inbox *Inbox, in WidgetIde
 		if !verifyHMAC(cfg.IdentitySecret, []byte(in.UserID), in.UserHash) {
 			return nil, Invalid("identity verification failed")
 		}
-		contact, err = a.ResolveContact(ctx, "livechat_user", in.UserID, hint)
+		contact, err = a.resolveContact(ctx, "livechat_user", in.UserID, hint, false)
 		if err == nil {
 			if tokenContact != "" && tokenContact != contact.ID {
 				// The token belongs to someone else (an earlier anonymous

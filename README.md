@@ -195,7 +195,7 @@ Create a key in **Settings → Profile and security** and send it as `Authorizat
 | `POST /api/uploads` | Upload an attachment (multipart field `file`) |
 | `GET /api/reports?from=&to=` | Reporting data |
 
-**Webhooks** (Settings → Webhooks) go to public https:// addresses only, without following redirects (see `-allow-private-urls` to reach your own network). They send `conversation.created`, `conversation.updated`, `message.created` and `csat.submitted`, signed with `X-Hollr-Signature: sha256=<HMAC of the body>`.
+**Webhooks** (Settings → Webhooks) go to public https:// addresses only, without following redirects (see `-allow-private-urls` to reach your own network). They send `conversation.created`, `conversation.updated`, `message.created` and `csat.submitted`, signed with `X-Hollr-Signature: sha256=<HMAC of the body>`. Private notes are included in `message.created` with `"kind": "note"`, so filter on that if your receiver should only see customer-facing messages.
 
 ## Security
 
@@ -203,7 +203,7 @@ Credentials and AI keys are encrypted at rest with AES-256-GCM. Hollr also inclu
 
 - bcrypt passwords
 - TOTP two-step verification
-- OpenID Connect single sign-on: Google, Microsoft Entra ID, Okta and Keycloak (accounts match on verified emails only)
+- OpenID Connect single sign-on: Google, Microsoft Entra ID, Okta and Keycloak (accounts match on verified emails only; only administrators can change it)
 - Role-based permissions
 - An activity log
 - CSRF checks and a strict Content Security Policy

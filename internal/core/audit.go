@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/aijacob/hollr/internal/db"
@@ -46,8 +47,8 @@ func (a *App) ListAudit(ctx context.Context, f AuditFilter) ([]AuditEntry, error
 	q := `SELECT id, actor_type, actor_id, actor_name, action, target_type, target_id, meta, ip, created_at FROM audit_logs WHERE 1=1`
 	var args []any
 	if f.Action != "" {
-		q += ` AND action ` + a.DB.Like() + ` ?`
-		args = append(args, f.Action+"%")
+		q += ` AND ` + a.DB.Like("action")
+		args = append(args, db.Prefix(f.Action))
 	}
 	if f.ActorID != "" {
 		q += ` AND actor_id = ?`
@@ -158,9 +159,16 @@ func (a *App) jobHandlers() map[string]jobHandler {
 	}
 }
 
+// jobTimeout bounds one job; a lease older than jobLease is presumed lost
+// (crash, kill) and the job is queued again.
+const (
+	jobTimeout = 4 * time.Minute
+	jobLease   = 10 * time.Minute
+)
+
 func (a *App) runJobs(ctx context.Context) {
 	handlers := a.jobHandlers()
-	for i := 0; i < 25; i++ {
+	for i := 0; i < 25 && ctx.Err() == nil; i++ {
 		var id, kind, payload string
 		var attempts int
 		err := a.DB.Row(ctx, `SELECT id, kind, payload, attempts FROM jobs WHERE status = 'queued' AND run_at <= ? ORDER BY run_at LIMIT 1`, db.Now()).
@@ -169,35 +177,59 @@ func (a *App) runJobs(ctx context.Context) {
 			return
 		}
 		// Claim it; another worker (or instance on Postgres) may race us.
-		res, err := a.DB.X(ctx, `UPDATE jobs SET status = 'running', attempts = attempts + 1 WHERE id = ? AND status = 'queued'`, id)
+		res, err := a.DB.X(ctx, `UPDATE jobs SET status = 'running', attempts = attempts + 1, claimed_at = ? WHERE id = ? AND status = 'queued'`, db.Now(), id)
 		if err != nil {
 			return
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			continue
 		}
-		h, ok := handlers[kind]
-		var jerr error
-		if !ok {
-			jerr = Invalid("no handler for job kind %q", kind)
-		} else {
-			jerr = h(ctx, json.RawMessage(payload))
-		}
-		if jerr == nil {
-			_, _ = a.DB.X(ctx, `DELETE FROM jobs WHERE id = ?`, id)
-			continue
-		}
-		attempts++
-		a.Log.Warn("job failed", "kind", kind, "attempt", attempts, "err", jerr)
-		if attempts >= 6 {
-			_, _ = a.DB.X(ctx, `UPDATE jobs SET status = 'failed', last_error = ? WHERE id = ?`, truncate(jerr.Error(), 500), id)
-			a.onJobGaveUp(ctx, kind, json.RawMessage(payload), jerr)
-			continue
-		}
-		backoff := time.Duration(1<<attempts) * 15 * time.Second
-		_, _ = a.DB.X(ctx, `UPDATE jobs SET status = 'queued', last_error = ?, run_at = ? WHERE id = ?`,
-			truncate(jerr.Error(), 500), time.Now().Add(backoff).UnixMilli(), id)
+		jerr := a.runJob(ctx, handlers, kind, json.RawMessage(payload))
+		// Bookkeeping must happen even when the job used up its deadline.
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		a.finishJob(bctx, id, kind, json.RawMessage(payload), attempts+1, jerr)
+		cancel()
 	}
+}
+
+func (a *App) runJob(ctx context.Context, handlers map[string]jobHandler, kind string, payload json.RawMessage) (err error) {
+	h, ok := handlers[kind]
+	if !ok {
+		return PermanentError{fmt.Sprintf("no handler for job kind %q", kind)}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			a.Log.Error("job panic", "kind", kind, "panic", r)
+			err = fmt.Errorf("job panicked: %v", r)
+		}
+	}()
+	// Its own budget, not what's left of the worker pass.
+	jctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jobTimeout)
+	defer cancel()
+	return h(jctx, payload)
+}
+
+func (a *App) finishJob(ctx context.Context, id, kind string, payload json.RawMessage, attempts int, jerr error) {
+	if jerr == nil {
+		_, _ = a.DB.X(ctx, `DELETE FROM jobs WHERE id = ?`, id)
+		return
+	}
+	a.Log.Warn("job failed", "kind", kind, "attempt", attempts, "err", jerr)
+	var perm PermanentError
+	if attempts >= 6 || asPermanent(jerr, &perm) {
+		_, _ = a.DB.X(ctx, `UPDATE jobs SET status = 'failed', last_error = ? WHERE id = ?`, truncate(jerr.Error(), 500), id)
+		a.onJobGaveUp(ctx, kind, payload, jerr)
+		return
+	}
+	backoff := time.Duration(1<<attempts) * 15 * time.Second
+	_, _ = a.DB.X(ctx, `UPDATE jobs SET status = 'queued', last_error = ?, run_at = ? WHERE id = ?`,
+		truncate(jerr.Error(), 500), time.Now().Add(backoff).UnixMilli(), id)
+}
+
+// requeueStaleJobs puts back jobs whose worker vanished mid-run.
+func (a *App) requeueStaleJobs(ctx context.Context) {
+	_, _ = a.DB.X(ctx, `UPDATE jobs SET status = 'queued', last_error = 'interrupted', run_at = ? WHERE status = 'running' AND claimed_at < ?`,
+		db.Now(), time.Now().Add(-jobLease).UnixMilli())
 }
 
 func (a *App) onJobGaveUp(ctx context.Context, kind string, payload json.RawMessage, err error) {

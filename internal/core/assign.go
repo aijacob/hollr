@@ -83,7 +83,7 @@ func (a *App) autoAssign(ctx context.Context, conv *Conversation) {
 			continue
 		}
 		var open int
-		_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM conversations WHERE assignee_id = ? AND status IN ('open','pending')`, id).Scan(&open)
+		_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM conversations WHERE assignee_id = ? AND status IN `+a.statusesIn(ctx, "open", "pending"), id).Scan(&open)
 		if u.MaxOpen > 0 && open >= u.MaxOpen {
 			continue
 		}

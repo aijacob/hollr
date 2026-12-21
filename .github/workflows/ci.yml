@@ -24,6 +24,12 @@ jobs:
           check-latest: true
       - run: go vet ./...
       - run: go test -race ./...
+      - name: Core tests on Postgres
+        run: go test -race ./internal/core
+        env:
+          HOLLR_TEST_PG: postgres://hollr:hollr@127.0.0.1:5432
+      - name: Fuzz the HTML sanitizer
+        run: go test -run '^$' -fuzz FuzzSanitizeHTML -fuzztime 30s ./internal/core
       - run: go build -o hollr ./cmd/hollr
       - name: Boot against Postgres
         run: |

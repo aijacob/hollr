@@ -128,6 +128,7 @@ func scanUser(sc interface{ Scan(...any) error }) (*User, error) {
 	}
 	u.TOTPEnabled, u.IsBot = totp == 1, bot == 1
 	_ = json.Unmarshal([]byte(perms), &u.Permissions)
+	u.Can("") // build the permission set now; the hub reads it from many goroutines
 	return &u, nil
 }
 

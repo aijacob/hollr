@@ -39,8 +39,18 @@ type Hub struct {
 func NewHub() *Hub { return &Hub{subs: map[*Subscriber]struct{}{}} }
 
 func (h *Hub) Add(s *Subscriber) {
+	s.User.Can("") // build the permission set before concurrent readers see it
 	h.mu.Lock()
 	h.subs[s] = struct{}{}
+	h.mu.Unlock()
+}
+
+// SetUser swaps the agent behind a subscriber, so a role or team change
+// takes effect on an open socket.
+func (h *Hub) SetUser(s *Subscriber, u *User) {
+	u.Can("")
+	h.mu.Lock()
+	s.User = u
 	h.mu.Unlock()
 }
 

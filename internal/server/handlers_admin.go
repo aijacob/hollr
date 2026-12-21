@@ -239,7 +239,14 @@ func (s *Server) listConfig(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, core.ErrForbidden)
 		return
 	}
-	list, err := s.app.ListConfig(r.Context(), kind)
+	var list []core.ConfigItem
+	var err error
+	if kind == "macro" && !userFrom(r).Can("macros:write") {
+		// Agents see shared macros and their own, not colleagues' personal ones.
+		list, err = s.app.MacrosFor(r.Context(), userFrom(r))
+	} else {
+		list, err = s.app.ListConfig(r.Context(), kind)
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -488,6 +495,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			err = s.app.SaveSetting(ctx, key, in)
 		}
 	case "sso":
+		// An identity provider can sign anyone in as any account, so only a
+		// full administrator may change it.
+		if !userFrom(r).Can("*") {
+			err = core.Invalid("Only an administrator can change single sign-on")
+			break
+		}
 		var in core.SSOSettings
 		if err = decode(r, &in); err == nil {
 			old := s.app.SSO()
@@ -508,6 +521,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
+			}
+			for _, p := range in.Providers {
+				if p.DefaultRole == "" {
+					continue
+				}
+				if gerr := s.app.CanGrantRole(ctx, userFrom(r), p.DefaultRole); gerr != nil {
+					err = gerr
+					break
+				}
+			}
+			if err != nil {
+				break
 			}
 			if in.DisablePassword {
 				enabled := false

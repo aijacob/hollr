@@ -41,8 +41,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	ct := at.Mime
-	inline := strings.HasPrefix(ct, "image/") && ct != "image/svg+xml" || ct == "application/pdf" ||
-		strings.HasPrefix(ct, "audio/") || strings.HasPrefix(ct, "video/")
+	inline := core.InlineSafe(ct)
 	if !inline {
 		ct = "application/octet-stream" // never render uploaded HTML/SVG in our origin
 	}
@@ -448,6 +447,10 @@ func (s *Server) portalPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) portalLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.app.Portal().Enabled {
+		s.renderStatus(w, r, 404, "The support portal is turned off.")
+		return
+	}
 	session, err := s.app.ExchangePortalLogin(r.Context(), r.PathValue("token"))
 	if err != nil {
 		http.Redirect(w, r, "/portal?expired=1", http.StatusFound)
@@ -458,6 +461,10 @@ func (s *Server) portalLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) portalRequestLink(w http.ResponseWriter, r *http.Request) {
+	if !s.app.Portal().Enabled {
+		s.fail(w, r, core.ErrNotFound)
+		return
+	}
 	var in struct{ Email string }
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
@@ -482,6 +489,10 @@ type portalHandler func(w http.ResponseWriter, r *http.Request, c *core.Contact)
 
 func (s *Server) portalAuth(h portalHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.app.Portal().Enabled {
+			s.fail(w, r, core.ErrNotFound)
+			return
+		}
 		ck, err := r.Cookie(portalCookie)
 		if err != nil {
 			writeJSON(w, 401, map[string]string{"error": "Please sign in"})

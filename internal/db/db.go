@@ -101,13 +101,23 @@ func (d *DB) Row(ctx context.Context, q string, args ...any) *sql.Row {
 	return d.QueryRowContext(ctx, d.Rebind(q), args...)
 }
 
-// Like returns the case-insensitive LIKE operator for the driver.
-func (d *DB) Like() string {
+// Like returns a case-insensitive pattern match of col against one ?
+// argument built with Contains or Prefix, which escape the wildcards.
+func (d *DB) Like(col string) string {
+	op := "LIKE"
 	if d.Driver == "postgres" {
-		return "ILIKE"
+		op = "ILIKE"
 	}
-	return "LIKE"
+	return col + " " + op + ` ? ESCAPE '\'`
 }
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// Contains is the pattern for "has q anywhere", with q taken literally.
+func Contains(q string) string { return "%" + likeEscaper.Replace(q) + "%" }
+
+// Prefix is the pattern for "starts with q", with q taken literally.
+func Prefix(q string) string { return likeEscaper.Replace(q) + "%" }
 
 // Tx runs fn inside a transaction.
 func (d *DB) Tx(ctx context.Context, fn func(tx *Tx) error) error {

@@ -23,7 +23,7 @@ export async function renderAuth(app) {
   const params = new URLSearchParams(location.search);
   if (info.needs_setup) return setup(app, info);
   if (params.get("totp")) return totp(app, info);
-  return login(app, info, params.get("sso_error"));
+  return login(app, info);
 }
 
 function errorBox() { return h("p.form-error", { role: "alert" }); }
@@ -48,12 +48,13 @@ function setup(app, info) {
   ws.focus();
 }
 
-async function login(app, info, ssoError) {
+async function login(app, info) {
   const providers = await fetch("/api/auth/providers").then((r) => r.json()).catch(() => ({ providers: [] }));
   const email = h("input", { type: "email", autocomplete: "username", required: true });
   const pass = h("input", { type: "password", autocomplete: "current-password", required: true });
   const err = errorBox();
-  if (ssoError) err.textContent = ssoError;
+  if (providers.sso_error) err.textContent = t(providers.sso_error);
+  if (new URLSearchParams(location.search).has("sso_error")) history.replaceState(null, "", "/");
   const sso = (providers.providers || []).map((p) => h("a.btn.block.sso", { href: p.url }, t("Continue with {name}", { name: p.name })));
   frame(app, info, h("form.auth-form", { onsubmit: async (e) => {
     e.preventDefault(); err.textContent = "";

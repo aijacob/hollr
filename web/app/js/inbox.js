@@ -392,7 +392,8 @@ function msgNode(m, prev) {
       body,
       (m.attachments || []).map(attachmentNode),
       m.meta?.html && !isHTML ? h("button.linkbtn", { onclick: () => viewOriginal(m) }, icon("mail", 13), t("View original email")) : null,
-      m.meta?.wa_template ? h("small.muted", t("WhatsApp template")) : null),
+      m.meta?.wa_template ? h("small.muted", t("WhatsApp template")) : null,
+      m.meta?.via ? h("small.muted", { dir: "auto" }, t("Sent through {a}; the reply address isn't verified", { a: m.meta.via })) : null),
     translated ? h("details.translation", { open: m.kind === "incoming" },
       h("summary", icon("translate", 13), m.kind === "incoming" ? t("Translated to {l}", { l: langName(m.translation_lang) }) : t("You wrote")),
       h("div", { dir: "auto" }, m.translation)) : null,
@@ -405,7 +406,14 @@ function langName(code) { try { return new Intl.DisplayNames([lang], { type: "la
 function sandboxHTML(el, html) {
   const f = h("iframe.email-frame", { sandbox: "allow-popups allow-popups-to-escape-sandbox", referrerpolicy: "no-referrer", title: t("Email content") });
   f.srcdoc = `<!doctype html><meta charset="utf-8"><base target="_blank"><style>body{margin:0;font:14px/1.5 system-ui,sans-serif;color:#1B1F3B;word-wrap:break-word}img{max-width:100%;height:auto}</style>${html}`;
-  f.onload = () => { try { f.style.height = Math.min(900, f.contentDocument.documentElement.scrollHeight + 8) + "px"; } catch {} };
+  // The frame has an opaque origin (no allow-same-origin, on purpose), so
+  // its content can't be measured; estimate a height and let the agent
+  // drag it taller.
+  const doc = new DOMParser().parseFromString(html || "", "text/html");
+  const text = (doc.body?.textContent || "").trim();
+  const blocks = doc.querySelectorAll("p,div,br,li,tr,h1,h2,h3,h4,blockquote").length;
+  const imgs = doc.querySelectorAll("img").length;
+  f.style.height = Math.max(120, Math.min(720, Math.ceil(text.length / 75) * 21 + blocks * 8 + imgs * 120 + 32)) + "px";
   el.append(f);
 }
 function viewOriginal(m) {
@@ -669,7 +677,7 @@ function attrRow(a, value, save, editable) {
   else if (d.type === "boolean") input = h("input", { type: "checkbox", checked: !!value, onchange: (e) => save(e.target.checked), "aria-label": a.name });
   else input = h("input.inline-edit", { type: d.type === "number" ? "number" : d.type === "date" ? "date" : d.type === "link" ? "url" : "text",
     value: value ?? "", placeholder: "—", "aria-label": a.name, onchange: (e) => save(e.target.value === "" ? null : d.type === "number" ? Number(e.target.value) : e.target.value) });
-  return h("div.kv", h("span.k", a.name), d.type === "link" && value && !editable ? h("a", { href: value, target: "_blank", rel: "noopener" }, value) : input);
+  return h("div.kv", h("span.k", a.name), d.type === "link" && value && !editable && /^https?:\/\//i.test(String(value)) ? h("a", { href: value, target: "_blank", rel: "noopener noreferrer" }, value) : input);
 }
 
 // ---------- new outbound conversation ----------

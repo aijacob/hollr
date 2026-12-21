@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"html"
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aijacob/hollr/internal/db"
+	xhtml "golang.org/x/net/html"
 )
 
 type Message struct {
@@ -61,6 +64,7 @@ func (a *App) addMessage(ctx context.Context, conv *Conversation, m Message, att
 	if m.Meta == nil {
 		m.Meta = map[string]any{}
 	}
+	m.Content, m.Translation = cleanText(m.Content), cleanText(m.Translation)
 	if m.ContentType == "html" {
 		m.Content = sanitizeHTML(m.Content)
 	}
@@ -227,13 +231,49 @@ func (a *App) setMessageStatus(ctx context.Context, id, status, errText string) 
 	}
 }
 
+// sendProgress tracks how many parts (attachments, then the text) of a
+// multi-part message a channel has already delivered, so a retry after a
+// partial failure doesn't send the first parts again.
+type sendProgress struct {
+	a    *App
+	msg  *Message
+	done int
+	last string
+}
+
+func (a *App) progressOf(msg *Message) *sendProgress {
+	p := &sendProgress{a: a, msg: msg}
+	if n, ok := msg.Meta["parts_sent"].(float64); ok {
+		p.done = int(n)
+	}
+	p.last, _ = msg.Meta["parts_last_id"].(string)
+	return p
+}
+
+// sent reports whether part i went out on an earlier attempt.
+func (p *sendProgress) sent(i int) bool { return i < p.done }
+
+// mark records part i as delivered with the channel's id for it.
+func (p *sendProgress) mark(ctx context.Context, i int, extID string) {
+	p.done, p.last = i+1, extID
+	p.msg.Meta["parts_sent"], p.msg.Meta["parts_last_id"] = p.done, extID
+	_, _ = p.a.DB.X(context.WithoutCancel(ctx), `UPDATE messages SET meta = ? WHERE id = ?`, mustJSON(p.msg.Meta), p.msg.ID)
+}
+
 // MarkDelivered updates outgoing messages from channel receipts.
 func (a *App) MarkDelivered(ctx context.Context, externalID, status string) {
-	var id string
-	if a.DB.Row(ctx, `SELECT id FROM messages WHERE external_id = ? AND kind = 'outgoing' LIMIT 1`, externalID).Scan(&id) == nil {
-		a.setMessageStatus(ctx, id, status, "")
+	var id, cur string
+	if a.DB.Row(ctx, `SELECT id, status FROM messages WHERE external_id = ? AND kind = 'outgoing' LIMIT 1`, externalID).Scan(&id, &cur) != nil {
+		return
 	}
+	// Receipts can arrive out of order; a late "delivered" never undoes "read".
+	if receiptRank[status] <= receiptRank[cur] && status != "failed" {
+		return
+	}
+	a.setMessageStatus(ctx, id, status, "")
 }
+
+var receiptRank = map[string]int{"pending": 0, "failed": 0, "sent": 1, "delivered": 2, "read": 3}
 
 // ---- attachments ----
 
@@ -267,9 +307,10 @@ func (a *App) SaveAttachment(ctx context.Context, filename, mimeType string, r i
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(r, head)
 	head = head[:n]
+	mimeType = normalizeMime(mimeType)
 	if mimeType == "" || mimeType == "application/octet-stream" {
-		mimeType = http.DetectContentType(head)
-		if ext := mime.TypeByExtension(filepath.Ext(filename)); ext != "" && strings.HasPrefix(mimeType, "application/octet") {
+		mimeType = normalizeMime(http.DetectContentType(head))
+		if ext := normalizeMime(mime.TypeByExtension(filepath.Ext(filename))); ext != "" && mimeType == "application/octet-stream" {
 			mimeType = ext
 		}
 	}
@@ -294,6 +335,30 @@ func (a *App) SaveAttachment(ctx context.Context, filename, mimeType string, r i
 		URL: "/files/" + id + "/" + urlSafeName(filename) + "?t=" + a.Sign("file", id)}, nil
 }
 
+// normalizeMime reduces a client-supplied content type to its bare,
+// lower-case media type ("image/SVG+xml; charset=x" becomes "image/svg+xml").
+func normalizeMime(ct string) string {
+	if ct == "" {
+		return ""
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return "application/octet-stream"
+	}
+	return strings.ToLower(mt)
+}
+
+// InlineSafe reports whether a stored attachment type may be shown in the
+// browser rather than downloaded. Scriptable types (HTML, SVG, XML) never are.
+func InlineSafe(ct string) bool {
+	switch normalizeMime(ct) {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "application/pdf":
+		return true
+	}
+	mt := normalizeMime(ct)
+	return strings.HasPrefix(mt, "audio/") || strings.HasPrefix(mt, "video/")
+}
+
 // OpenAttachment returns the file for a signed download link.
 func (a *App) OpenAttachment(ctx context.Context, id, token string) (*Attachment, *os.File, error) {
 	if subtle.ConstantTimeCompare([]byte(token), []byte(a.Sign("file", id))) != 1 {
@@ -313,6 +378,32 @@ func (a *App) OpenAttachment(ctx context.Context, id, token string) (*Attachment
 
 func (a *App) readAttachment(at Attachment) ([]byte, error) {
 	return os.ReadFile(filepath.Join(a.Cfg.DataDir, "uploads", filepath.Clean("/"+at.path)))
+}
+
+// attachmentFiles lists the stored files of messages in conversations
+// matching where (a condition on c), so they can be removed from disk after
+// the rows go away through ON DELETE CASCADE.
+func (a *App) attachmentFiles(ctx context.Context, where string, args ...any) []string {
+	rows, err := a.DB.Q(ctx, `SELECT at.path FROM attachments at JOIN messages m ON m.id = at.message_id
+		JOIN conversations c ON c.id = m.conversation_id WHERE `+where, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if rows.Scan(&p) == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (a *App) removeFiles(paths []string) {
+	for _, p := range paths {
+		_ = os.Remove(filepath.Join(a.Cfg.DataDir, "uploads", filepath.Clean("/"+p)))
+	}
 }
 
 func (a *App) cleanOrphanAttachments(ctx context.Context) {
@@ -396,11 +487,17 @@ type PermanentError struct{ Msg string }
 func (e PermanentError) Error() string { return e.Msg }
 
 func asPermanent(err error, out *PermanentError) bool {
-	if p, ok := err.(PermanentError); ok {
-		*out = p
-		return true
+	return errors.As(err, out)
+}
+
+// cleanText makes text from outside storable everywhere: Postgres rejects
+// NUL bytes and invalid UTF-8 (a mislabelled email charset), which would
+// otherwise fail the insert again on every retry.
+func cleanText(s string) string {
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", "")
 	}
-	return false
+	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
 // ---- HTML helpers ----
@@ -408,21 +505,121 @@ func asPermanent(err error, out *PermanentError) bool {
 var (
 	tagRe        = regexp.MustCompile(`(?s)<[^>]*>`)
 	scriptRe     = regexp.MustCompile(`(?is)<(script|style|iframe|object|embed|form|input|button|textarea|select|meta|link|base)[^>]*>.*?</(script|style|iframe|object|embed|form|textarea|select)>|<(script|style|iframe|object|embed|form|input|button|textarea|select|meta|link|base)[^>]*/?>`)
-	eventAttrRe  = regexp.MustCompile(`(?i)\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)`)
-	jsURLRe      = regexp.MustCompile(`(?i)(href|src|action|xlink:href)\s*=\s*("\s*(javascript|vbscript|data):[^"]*"|'\s*(javascript|vbscript|data):[^']*'|(javascript|vbscript|data):[^\s>]+)`)
-	styleAttrRe  = regexp.MustCompile(`(?i)\s+style\s*=\s*("[^"]*expression[^"]*"|'[^']*expression[^']*')`)
 	blockBreakRe = regexp.MustCompile(`(?i)<\s*(br|/p|/div|/li|/tr|/h[1-6])\s*/?>`)
 )
 
-// sanitizeHTML strips active content from email HTML. The agent UI also
-// renders HTML inside a sandboxed iframe with no script permission, so this
-// is a second layer, not the only one.
+// sanitizeHTML keeps the formatting of email HTML and drops everything
+// active. It re-serialises a parsed token stream against an allowlist, so
+// split or nested tags and entity-encoded URLs can't smuggle script through.
+// The agent UI also renders HTML in a sandboxed iframe with no script
+// permission, so this is a second layer, not the only one.
 func sanitizeHTML(s string) string {
-	s = scriptRe.ReplaceAllString(s, "")
-	s = eventAttrRe.ReplaceAllString(s, "")
-	s = jsURLRe.ReplaceAllString(s, `$1="#"`)
-	s = styleAttrRe.ReplaceAllString(s, "")
-	return s
+	z := xhtml.NewTokenizer(strings.NewReader(s))
+	var b strings.Builder
+	skip := 0 // depth inside an element whose content is dropped
+	for {
+		tt := z.Next()
+		if tt == xhtml.ErrorToken {
+			return b.String()
+		}
+		tok := z.Token()
+		name := tok.Data
+		switch tt {
+		case xhtml.TextToken:
+			if skip == 0 {
+				b.WriteString(xhtml.EscapeString(tok.Data))
+			}
+		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
+			if dropContent[name] {
+				if tt == xhtml.StartTagToken && !voidTags[name] {
+					skip++
+				}
+				continue
+			}
+			if skip > 0 || !allowedTags[name] {
+				continue
+			}
+			b.WriteByte('<')
+			b.WriteString(name)
+			for _, at := range tok.Attr {
+				k := strings.ToLower(at.Key)
+				if at.Namespace != "" || !allowedAttrs[k] {
+					continue
+				}
+				v := at.Val
+				if urlAttrs[k] && !safeURL(v, k == "src") {
+					continue
+				}
+				if k == "style" && !safeStyle(v) {
+					continue
+				}
+				b.WriteByte(' ')
+				b.WriteString(k)
+				b.WriteString(`="`)
+				b.WriteString(xhtml.EscapeString(v))
+				b.WriteByte('"')
+			}
+			if tt == xhtml.SelfClosingTagToken {
+				b.WriteString(" /")
+			}
+			b.WriteByte('>')
+		case xhtml.EndTagToken:
+			if dropContent[name] {
+				if skip > 0 {
+					skip--
+				}
+				continue
+			}
+			if skip > 0 || !allowedTags[name] || voidTags[name] {
+				continue
+			}
+			b.WriteString("</" + name + ">")
+		}
+		// Comments and doctypes are dropped.
+	}
+}
+
+func wordSet(words string) map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(words) {
+		m[w] = true
+	}
+	return m
+}
+
+var (
+	allowedTags = wordSet(`a abbr address b bdi bdo big blockquote br caption center cite code col colgroup dd del div dl dt em
+		font h1 h2 h3 h4 h5 h6 hr i img ins kbd li ol p pre q s small span strike strong sub sup table tbody td tfoot th
+		thead tr tt u ul wbr`)
+	voidTags    = wordSet(`br col hr img wbr input meta link base`)
+	dropContent = wordSet(`script style iframe frame frameset object embed applet form input button textarea select option
+		meta link base head title svg math template noscript xml video audio canvas portal`)
+	allowedAttrs = wordSet(`href src alt title width height align valign colspan rowspan border cellpadding cellspacing
+		bgcolor color face size dir lang style class start type cite datetime`)
+	urlAttrs = wordSet(`href src cite`)
+)
+
+// safeURL allows web, mail and phone links, inline images and cid: parts.
+func safeURL(v string, image bool) bool {
+	v = strings.TrimSpace(v)
+	u, err := url.Parse(v)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "", "http", "https", "mailto", "tel", "cid":
+		// A scheme hidden behind control characters parses as a path.
+		return !strings.ContainsAny(v, "\x00\t\n\r") && !strings.Contains(strings.ToLower(v), "script:")
+	case "data":
+		return image && strings.HasPrefix(strings.ToLower(u.Opaque), "image/") && !strings.HasPrefix(strings.ToLower(u.Opaque), "image/svg")
+	}
+	return false
+}
+
+func safeStyle(v string) bool {
+	l := strings.ToLower(v)
+	return !strings.Contains(l, "expression") && !strings.Contains(l, "url(") && !strings.Contains(l, "javascript:") &&
+		!strings.Contains(l, "behavior") && !strings.Contains(l, "@import") && !strings.Contains(l, "\\")
 }
 
 func stripHTML(s string) string {

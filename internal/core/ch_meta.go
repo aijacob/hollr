@@ -144,6 +144,9 @@ func (c *whatsAppChannel) Webhook(ctx context.Context, inbox *Inbox, w http.Resp
 	}
 	// Acknowledge fast; Meta retries anything slower than a few seconds.
 	w.WriteHeader(http.StatusOK)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush() // send the 200 now, not after media downloads
+	}
 
 	var p struct {
 		Entry []struct {
@@ -360,8 +363,16 @@ func (c *whatsAppChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversa
 		return firstID(out.Messages), nil
 	}
 
-	var lastID string
+	prog := c.a.progressOf(msg)
+	lastID := prog.last
 	for i, at := range msg.Attachments {
+		if prog.sent(i) {
+			// Already delivered; the first part may have carried the text.
+			if i == 0 && !strings.HasPrefix(at.Mime, "audio/") && msg.Content != "" && len(msg.Content) < 1000 {
+				msg.Content = ""
+			}
+			continue
+		}
 		mediaID, err := c.uploadMedia(ctx, cfg, at)
 		if err != nil {
 			return "", err
@@ -389,11 +400,12 @@ func (c *whatsAppChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversa
 			return "", err
 		}
 		lastID = firstID(out.Messages)
+		prog.mark(ctx, i, lastID)
 		if i == 0 && media["caption"] != nil {
 			msg.Content = ""
 		}
 	}
-	if strings.TrimSpace(msg.Content) != "" {
+	if strings.TrimSpace(msg.Content) != "" && !prog.sent(len(msg.Attachments)) {
 		text := msg.Content
 		if msg.ContentType == "html" {
 			text = stripHTML(text)
@@ -520,6 +532,9 @@ func (c *metaChannel) Webhook(ctx context.Context, inbox *Inbox, w http.Response
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush() // send the 200 now, not after media downloads
+	}
 	var p struct {
 		Object string `json:"object"`
 		Entry  []struct {
@@ -639,8 +654,12 @@ func (c *metaChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation
 	var out struct {
 		MessageID string `json:"message_id"`
 	}
-	var last string
-	for _, at := range msg.Attachments {
+	prog := c.a.progressOf(msg)
+	last := prog.last
+	for i, at := range msg.Attachments {
+		if prog.sent(i) {
+			continue
+		}
 		kind := "file"
 		switch {
 		case strings.HasPrefix(at.Mime, "image/"):
@@ -656,8 +675,9 @@ func (c *metaChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation
 			return "", err
 		}
 		last = out.MessageID
+		prog.mark(ctx, i, last)
 	}
-	if strings.TrimSpace(msg.Content) != "" {
+	if strings.TrimSpace(msg.Content) != "" && !prog.sent(len(msg.Attachments)) {
 		text := msg.Content
 		if msg.ContentType == "html" {
 			text = stripHTML(text)

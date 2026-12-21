@@ -25,7 +25,7 @@ import (
 	"github.com/aijacob/hollr/internal/db"
 )
 
-const Version = "1.0.1"
+const Version = "1.0.2"
 
 type Config struct {
 	Addr        string // listen address, e.g. :9000
@@ -59,6 +59,8 @@ type App struct {
 
 	mu       sync.RWMutex
 	settings map[string]json.RawMessage
+
+	inbound keyLock // per-sender serialisation of inbound messages
 
 	stop chan struct{}
 	wg   sync.WaitGroup

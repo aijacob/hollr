@@ -71,7 +71,7 @@ func (a *App) runAutomations(ctx context.Context, event string, conv *Conversati
 		}
 		actor := Actor{Type: "system", ID: r.Item.ID, Name: "Automation “" + r.Item.Name + "”"}
 		for _, act := range r.Data.Actions {
-			if err := a.runAction(ctx, actor, conv, act); err != nil {
+			if err := a.runAction(ctx, nil, actor, conv, act); err != nil {
 				a.Log.Warn("automation action failed", "rule", r.Item.Name, "action", act.Type, "err", err)
 			}
 			if fresh, err := a.getConv(ctx, conv.ID); err == nil {
@@ -220,18 +220,25 @@ func (a *App) evalCondition(ctx context.Context, c Condition, conv *Conversation
 	return false
 }
 
-func (a *App) runAction(ctx context.Context, actor Actor, conv *Conversation, act Action) error {
+// runAction applies one automation or macro action. u is the agent applying a
+// macro, or nil for automation rules; every change goes through
+// UpdateConversation as u so a macro can never do more than its user could by
+// hand.
+func (a *App) runAction(ctx context.Context, u *User, actor Actor, conv *Conversation, act Action) error {
 	v := strings.TrimSpace(act.Value)
 	switch act.Type {
 	case "assign_agent":
 		if v == "auto" || v == "round_robin" {
+			if u != nil && !u.Can("conversations:assign") {
+				return ErrForbidden
+			}
 			a.autoAssign(ctx, conv)
 			return nil
 		}
-		_, err := a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{AssigneeID: &v})
+		_, err := a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{AssigneeID: &v})
 		return err
 	case "assign_team":
-		_, err := a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{TeamID: &v})
+		_, err := a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{TeamID: &v})
 		if err == nil {
 			if fresh, err := a.getConv(ctx, conv.ID); err == nil && fresh.AssigneeID == "" {
 				a.autoAssign(ctx, fresh)
@@ -239,23 +246,23 @@ func (a *App) runAction(ctx context.Context, actor Actor, conv *Conversation, ac
 		}
 		return err
 	case "set_priority":
-		_, err := a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{Priority: &v})
+		_, err := a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{Priority: &v})
 		return err
 	case "set_status":
-		_, err := a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{Status: &v})
+		_, err := a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{Status: &v})
 		return err
 	case "add_tag":
-		_, err := a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{AddTags: strings.Split(v, ",")})
+		_, err := a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{AddTags: strings.Split(v, ",")})
 		return err
 	case "remove_tag":
-		_, err := a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{RemoveTags: strings.Split(v, ",")})
+		_, err := a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{RemoveTags: strings.Split(v, ",")})
 		return err
 	case "set_attribute":
 		k, val, ok := strings.Cut(v, "=")
 		if !ok {
 			return Invalid("set_attribute expects key=value")
 		}
-		_, err := a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{Attributes: map[string]any{strings.TrimSpace(k): strings.TrimSpace(val)}})
+		_, err := a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{Attributes: map[string]any{strings.TrimSpace(k): strings.TrimSpace(val)}})
 		return err
 	case "snooze_hours":
 		h, err := strconv.ParseFloat(v, 64)
@@ -264,12 +271,20 @@ func (a *App) runAction(ctx context.Context, actor Actor, conv *Conversation, ac
 		}
 		until := time.Now().Add(time.Duration(h * float64(time.Hour))).UnixMilli()
 		st := "snoozed"
-		_, err = a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{Status: &st, SnoozedUntil: &until})
+		_, err = a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{Status: &st, SnoozedUntil: &until})
 		return err
 	case "add_note":
 		_, err := a.addMessage(ctx, conv, Message{Kind: "note", SenderType: "system", SenderID: actor.ID, Content: a.renderTemplate(ctx, v, conv)}, nil)
 		return err
 	case "send_reply":
+		// An autoresponder that ignores Auto-Submitted could bounce replies
+		// back and forth forever; three automated replies an hour is plenty.
+		var recent int
+		_ = a.DB.Row(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND kind = 'outgoing' AND sender_type = 'system' AND created_at > ?`,
+			conv.ID, time.Now().Add(-time.Hour).UnixMilli()).Scan(&recent)
+		if recent >= 3 {
+			return Invalid("skipped: this conversation already had %d automated replies in the last hour", recent)
+		}
 		_, err := a.SystemReply(ctx, conv, a.renderTemplate(ctx, v, conv), "system")
 		return err
 	case "notify_agent":
@@ -277,15 +292,18 @@ func (a *App) runAction(ctx context.Context, actor Actor, conv *Conversation, ac
 		if target == "" || target == "assignee" {
 			target = conv.AssigneeID
 		}
-		a.Notify(ctx, target, "automation", actor.Name, fmt.Sprintf("#%d %s", conv.Number, conv.Subject), conv.ID)
+		if u != nil && target != conv.AssigneeID && !u.Can("conversations:assign") {
+			return ErrForbidden
+		}
+		a.notifyIfVisible(ctx, target, conv, "automation", actor.Name, fmt.Sprintf("#%d %s", conv.Number, conv.Subject))
 		return nil
 	case "ai_handoff":
 		t := true
-		_, err := a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{AIActive: &t})
+		_, err := a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{AIActive: &t})
 		return err
 	case "ai_takeover":
 		f := false
-		_, err := a.UpdateConversation(ctx, nil, actor, conv.ID, ConvUpdate{AIActive: &f})
+		_, err := a.UpdateConversation(ctx, u, actor, conv.ID, ConvUpdate{AIActive: &f})
 		return err
 	}
 	return Invalid("unknown action %q", act.Type)
@@ -364,19 +382,61 @@ func (a *App) MacrosFor(ctx context.Context, u *User) ([]ConfigItem, error) {
 	for _, it := range items {
 		var m Macro
 		_ = jsonUnmarshal(it.Data, &m)
-		switch m.Visibility {
-		case "team":
-			if !u.InTeam(m.TeamID) && !u.Can("macros:write") {
-				continue
-			}
-		case "user":
-			if m.UserID != u.ID {
-				continue
-			}
+		if m.visibleTo(u) {
+			out = append(out, it)
 		}
-		out = append(out, it)
 	}
 	return out, nil
+}
+
+// macroAllowed applies UpdateConversation's rules to one macro action ahead
+// of time, so ApplyMacro can refuse before changing anything.
+func macroAllowed(u *User, conv *Conversation, act Action) error {
+	v := strings.TrimSpace(act.Value)
+	assign := u.Can("conversations:assign")
+	switch act.Type {
+	case "send_reply", "add_note":
+		return nil
+	case "assign_agent":
+		if v == "auto" || v == "round_robin" {
+			if !assign {
+				return ErrForbidden
+			}
+			return nil
+		}
+		if v != conv.AssigneeID && !assign {
+			claim := v == u.ID && conv.AssigneeID == ""
+			release := v == "" && conv.AssigneeID == u.ID
+			if !claim && !release {
+				return ErrForbidden
+			}
+		}
+	case "assign_team":
+		if v != conv.TeamID && !assign {
+			return ErrForbidden
+		}
+	case "notify_agent":
+		if v != "" && v != "assignee" && v != conv.AssigneeID && !assign {
+			return ErrForbidden
+		}
+		return nil
+	}
+	if !u.Can("conversations:update") {
+		return ErrForbidden
+	}
+	return nil
+}
+
+// visibleTo reports whether u may see and apply the macro. Personal macros
+// belong to their owner alone, even for macro admins.
+func (m *Macro) visibleTo(u *User) bool {
+	switch m.Visibility {
+	case "team":
+		return u.InTeam(m.TeamID) || u.Can("macros:write")
+	case "user":
+		return m.UserID == u.ID
+	}
+	return true
 }
 
 // ApplyMacro runs a macro's actions and returns its rendered reply text, which
@@ -392,15 +452,63 @@ func (a *App) ApplyMacro(ctx context.Context, u *User, ip, convID, macroID strin
 	}
 	var m Macro
 	_ = jsonUnmarshal(item.Data, &m)
+	if !m.visibleTo(u) {
+		return "", nil, ErrNotFound
+	}
 	actor := UserActor(u, ip)
 	actor.Name = u.Name + " (macro “" + item.Name + "”)"
+	// Check every action before changing anything, so a macro is applied
+	// whole or not at all. Assignment goes last (team and agent together),
+	// since it can take the conversation out of the agent's view.
+	var updates, notifies []Action
+	var assign ConvUpdate
+	autoAssign := false
 	for _, act := range m.Actions {
-		if act.Type == "send_reply" || act.Type == "add_note" {
-			continue
-		}
-		if err := a.runAction(ctx, actor, conv, act); err != nil {
+		if err := macroAllowed(u, conv, act); err != nil {
 			return "", nil, err
 		}
+		v := strings.TrimSpace(act.Value)
+		switch act.Type {
+		case "send_reply", "add_note":
+		case "assign_team":
+			assign.TeamID = &v
+		case "assign_agent":
+			if v == "auto" || v == "round_robin" {
+				autoAssign = true
+			} else {
+				assign.AssigneeID = &v
+			}
+		case "notify_agent":
+			notifies = append(notifies, act)
+		default:
+			updates = append(updates, act)
+		}
+	}
+	for _, act := range updates {
+		if err := a.runAction(ctx, u, actor, conv, act); err != nil {
+			return "", nil, err
+		}
+		if fresh, err := a.getConv(ctx, conv.ID); err == nil {
+			conv = fresh
+		}
+	}
+	if assign.TeamID != nil || assign.AssigneeID != nil {
+		fresh, err := a.UpdateConversation(ctx, u, actor, conv.ID, assign)
+		if err != nil {
+			return "", nil, err
+		}
+		conv = fresh
+	}
+	if autoAssign {
+		if fresh, err := a.getConv(ctx, conv.ID); err == nil && fresh.AssigneeID == "" {
+			a.autoAssign(ctx, fresh)
+		}
+	}
+	if fresh, err := a.getConv(ctx, conv.ID); err == nil {
+		conv = fresh
+	}
+	for _, act := range notifies {
+		_ = a.runAction(ctx, nil, actor, conv, act) // permission checked above
 	}
 	m.UseCount++
 	_, _ = a.DB.X(ctx, `UPDATE config_items SET data = ? WHERE id = ?`, mustJSON(m), item.ID)

@@ -5,13 +5,16 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type telegramChannel struct{ a *App }
@@ -55,6 +58,7 @@ type tgUpdate struct {
 		} `json:"location"`
 		Contact *struct {
 			PhoneNumber string `json:"phone_number"`
+			UserID      int64  `json:"user_id"`
 		} `json:"contact"`
 	} `json:"message"`
 }
@@ -72,7 +76,13 @@ func (c *telegramChannel) api(ctx context.Context, token, method string, body an
 func (c *telegramChannel) do(req *http.Request, out any) error {
 	resp, err := c.a.HTTP.Do(req)
 	if err != nil {
-		return err
+		// The request URL carries the bot token; keep it out of errors, which
+		// end up in logs and on failed messages.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return fmt.Errorf("telegram: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -125,8 +135,14 @@ func (c *telegramChannel) Webhook(ctx context.Context, inbox *Inbox, w http.Resp
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	// Answer only after the message is stored: a 5xx makes Telegram retry,
+	// and the dedupe key makes the retry harmless.
+	if err := c.ingest(context.WithoutCancel(ctx), inbox, cfg, u); err != nil && !skippable(err) {
+		c.a.Log.Warn("telegram ingest", "inbox", inbox.Name, "err", err)
+		http.Error(w, "try again", http.StatusServiceUnavailable)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
-	c.ingest(context.WithoutCancel(ctx), inbox, cfg, u)
 }
 
 func (c *telegramChannel) Poll(ctx context.Context, inbox *Inbox) error {
@@ -135,27 +151,40 @@ func (c *telegramChannel) Poll(ctx context.Context, inbox *Inbox) error {
 	if cfg.Mode != "polling" || cfg.BotToken == "" {
 		return nil
 	}
+	// After a week without updates Telegram may restart update ids at a
+	// random value, possibly below our cursor; an old cursor is dropped so
+	// those updates aren't taken as already confirmed.
+	offset := cfg.LastUpdateID + 1
+	if cfg.LastUpdateID == 0 || time.Since(time.UnixMilli(cfg.LastUpdateAt)) > 6*24*time.Hour {
+		offset = 0
+	}
 	var updates []tgUpdate
-	if err := c.api(ctx, cfg.BotToken, "getUpdates", map[string]any{"offset": cfg.LastUpdateID + 1, "timeout": 0, "allowed_updates": []string{"message"}}, &updates); err != nil {
+	if err := c.api(ctx, cfg.BotToken, "getUpdates", map[string]any{"offset": offset, "timeout": 0, "allowed_updates": []string{"message"}}, &updates); err != nil {
 		return err
 	}
-	last := cfg.LastUpdateID
+	if len(updates) == 0 {
+		return nil
+	}
+	last := int64(0)
+	var ierr error
 	for _, u := range updates {
-		c.ingest(ctx, inbox, cfg, u)
-		if u.UpdateID > last {
-			last = u.UpdateID
+		if err := c.ingest(ctx, inbox, cfg, u); err != nil && !skippable(err) {
+			ierr = err // stop here; this update and later ones come again next poll
+			break
 		}
+		last = u.UpdateID
 	}
-	if last != cfg.LastUpdateID {
+	if last != 0 {
 		c.a.updateInboxConfig(ctx, inbox, "last_update_id", last)
+		c.a.updateInboxConfig(ctx, inbox, "last_update_at", time.Now().UnixMilli())
 	}
-	return nil
+	return ierr
 }
 
-func (c *telegramChannel) ingest(ctx context.Context, inbox *Inbox, cfg TelegramConfig, u tgUpdate) {
+func (c *telegramChannel) ingest(ctx context.Context, inbox *Inbox, cfg TelegramConfig, u tgUpdate) error {
 	m := u.Message
 	if m == nil || m.Chat.Type != "private" {
-		return
+		return nil
 	}
 	name := strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
 	if name == "" && m.From.Username != "" {
@@ -165,12 +194,15 @@ func (c *telegramChannel) ingest(ctx context.Context, inbox *Inbox, cfg Telegram
 	if m.From.LanguageCode != "" {
 		hint.Language = &m.From.LanguageCode
 	}
-	if m.Contact != nil {
+	// A shared contact card only identifies the sender when it is their own
+	// (Telegram's "share my phone number"). Anyone can send someone else's
+	// card, which must not link this chat to that person's contact.
+	if m.Contact != nil && m.Contact.UserID != 0 && m.Contact.UserID == m.From.ID {
 		hint.Phone = &m.Contact.PhoneNumber
 	}
 	contact, err := c.a.ResolveContact(ctx, "telegram", strconv.FormatInt(m.Chat.ID, 10), hint)
 	if err != nil {
-		return
+		return err
 	}
 	content := m.Text
 	if content == "/start" {
@@ -230,6 +262,7 @@ func (c *telegramChannel) ingest(ctx context.Context, inbox *Inbox, cfg Telegram
 			_, _ = c.a.DB.X(ctx, `UPDATE conversations SET language = ? WHERE id = ?`, lang, conv.ID)
 		}
 	}
+	return err
 }
 
 func (c *telegramChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation, contact *Contact, msg *Message) (string, error) {
@@ -239,8 +272,12 @@ func (c *telegramChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversa
 	if chatID == "" {
 		return "", PermanentError{"no Telegram chat for this contact"}
 	}
-	var last string
-	for _, at := range msg.Attachments {
+	prog := c.a.progressOf(msg)
+	last := prog.last
+	for i, at := range msg.Attachments {
+		if prog.sent(i) {
+			continue
+		}
 		data, err := c.a.readAttachment(at)
 		if err != nil {
 			continue
@@ -270,8 +307,9 @@ func (c *telegramChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversa
 			return "", err
 		}
 		last = fmt.Sprintf("tg:%s:%d", chatID, out.MessageID)
+		prog.mark(ctx, i, last)
 	}
-	if strings.TrimSpace(msg.Content) != "" {
+	if strings.TrimSpace(msg.Content) != "" && !prog.sent(len(msg.Attachments)) {
 		text := msg.Content
 		if msg.ContentType == "html" {
 			text = stripHTML(text)
