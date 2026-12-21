@@ -25,7 +25,7 @@ import (
 	"github.com/aijacob/hollr/internal/db"
 )
 
-const Version = "1.0.0"
+const Version = "1.0.1"
 
 type Config struct {
 	Addr        string // listen address, e.g. :9000
