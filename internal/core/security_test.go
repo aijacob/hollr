@@ -30,15 +30,17 @@ func TestTOTPCodeCannotBeReplayed(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ = a.GetUser(ctx, u.ID)
-	if err := a.TOTPEnable(ctx, u, totpCode(secret, time.Now()), ""); err != nil {
+	spent := totpCode(secret, time.Now())
+	if err := a.TOTPEnable(ctx, u, spent, ""); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
 	res, err := a.Login(ctx, "sara@oldport.ae", "correct-horse-1", "203.0.113.9", "test")
 	if err != nil || !res.NeedsTOTP {
 		t.Fatalf("login: %v", err)
 	}
-	// The code used to enable 2FA was spent; reusing it must fail.
-	if _, err := a.VerifyTOTP(ctx, res.Token, totpCode(secret, time.Now()), "203.0.113.9"); err == nil {
+	// The code used to enable 2FA was spent; reusing it must fail. Signing in
+	// takes a while, so a code made now could already be the next one.
+	if _, err := a.VerifyTOTP(ctx, res.Token, spent, "203.0.113.9"); err == nil {
 		t.Fatal("a spent TOTP code was accepted again")
 	}
 	// The next step's code is fresh and works once.
