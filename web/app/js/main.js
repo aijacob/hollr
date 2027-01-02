@@ -1,5 +1,5 @@
 // Hollr agent app: boot, API client, realtime, router and the app shell.
-import { h, mount, icon, t, toast, menu, avatar, setLang, modal, field, lang } from "./ui.js";
+import { h, mount, icon, t, toast, menu, avatar, setLang, modal, lang, serverText } from "./ui.js";
 import { renderAuth } from "./auth.js";
 
 export const S = { boot: null, me: null, counts: {}, notif: { items: [], unread: 0 }, online: new Set() };
@@ -14,7 +14,7 @@ export async function api(path, opts = {}) {
   const res = await fetch("/api" + path, init);
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && !opts.noRedirect && S.boot) { location.href = "/"; throw new Error(t("Please sign in")); }
-  if (!res.ok) { const e = new Error(data.error || t("Something went wrong")); e.status = res.status; e.data = data; throw e; }
+  if (!res.ok) { const e = new Error(serverText(data) || t("Something went wrong")); e.status = res.status; e.data = data; throw e; }
   return data;
 }
 
@@ -70,6 +70,15 @@ document.addEventListener("click", (e) => {
 
 let main, rail, currentCleanup;
 export function setCleanup(fn) { currentCleanup = fn; }
+
+// A mistake in the app must not look like a button that does nothing.
+function report(err) {
+  if (!err || err.name === "AbortError") return;
+  console.error(err);
+  toast(err.status ? err.message : t("Something went wrong in the app: {e}", { e: err.message || err }), "error");
+}
+window.addEventListener("error", (e) => report(e.error));
+window.addEventListener("unhandledrejection", (e) => report(e.reason));
 
 async function render() {
   if (!S.boot) return;
@@ -179,7 +188,9 @@ document.addEventListener("keydown", (e) => {
 });
 
 export async function reloadBoot() {
-  S.boot = await api("/bootstrap", { noRedirect: true });
+  const boot = await api("/bootstrap", { noRedirect: true });
+  for (const k of ["users", "teams", "roles", "inboxes", "statuses", "attributes", "hours", "tags"]) boot[k] ||= [];
+  S.boot = boot;
   S.me = S.boot.me; S.counts = S.boot.counts;
   document.documentElement.style.setProperty("--accent", S.boot.general.accent || "#FFC83D");
 }

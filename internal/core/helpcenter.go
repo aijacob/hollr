@@ -164,8 +164,8 @@ func (a *App) ListArticles(ctx context.Context, f ArticleFilter) ([]*Article, er
 		args = append(args, f.Status)
 	}
 	if s := strings.TrimSpace(f.Query); s != "" {
-		like := db.Contains(s)
-		q += ` AND (` + a.DB.Like("title") + ` OR ` + a.DB.Like("body") + `)`
+		like := db.Contains(db.FoldText(s))
+		q += ` AND (` + a.DB.FoldLike("title") + ` OR ` + a.DB.FoldLike("body") + `)`
 		args = append(args, like, like)
 	}
 	rows, err := a.DB.Q(ctx, q+` ORDER BY position, title`, args...)
@@ -185,15 +185,20 @@ func (a *App) ListArticles(ctx context.Context, f ArticleFilter) ([]*Article, er
 	return out, rows.Err()
 }
 
-func (a *App) GetArticle(ctx context.Context, id string) (*Article, error) {
-	x, err := scanArticle(a.DB.Row(ctx, `SELECT `+articleCols+` FROM hc_articles WHERE id = ?`, id))
+// GetArticle loads an article; drafts only when asked for.
+func (a *App) GetArticle(ctx context.Context, id string, drafts bool) (*Article, error) {
+	q := `SELECT ` + articleCols + ` FROM hc_articles WHERE id = ?`
+	if !drafts {
+		q += ` AND status = 'published'`
+	}
+	x, err := scanArticle(a.DB.Row(ctx, q, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	a.fillArticle(ctx, x)
+	a.fillArticle(ctx, x, !drafts)
 	return x, nil
 }
 
@@ -202,14 +207,20 @@ func (a *App) GetArticleBySlug(ctx context.Context, locale, slug string) (*Artic
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	a.fillArticle(ctx, x)
+	a.fillArticle(ctx, x, true)
 	return x, nil
 }
 
-func (a *App) fillArticle(ctx context.Context, x *Article) {
+// fillArticle adds the rendered body and the links to other languages, for
+// readers only the published ones.
+func (a *App) fillArticle(ctx context.Context, x *Article, published bool) {
 	x.HTML = RenderMarkdown(x.Body)
 	x.Translations = []ArticleRef{}
-	rows, err := a.DB.Q(ctx, `SELECT id, locale, slug FROM hc_articles WHERE group_id = ? AND id <> ?`, x.GroupID, x.ID)
+	q := `SELECT id, locale, slug FROM hc_articles WHERE group_id = ? AND id <> ?`
+	if published {
+		q += ` AND status = 'published'`
+	}
+	rows, err := a.DB.Q(ctx, q, x.GroupID, x.ID)
 	if err != nil {
 		return
 	}
@@ -275,7 +286,7 @@ func (a *App) SaveArticle(ctx context.Context, actor Actor, x Article) (*Article
 		return nil, err
 	}
 	a.Audit(ctx, actor, "article.saved", "article", x.ID, map[string]any{"title": x.Title, "status": x.Status})
-	return a.GetArticle(ctx, x.ID)
+	return a.GetArticle(ctx, x.ID, true)
 }
 
 func (a *App) DeleteArticle(ctx context.Context, actor Actor, id string) error {
@@ -300,16 +311,9 @@ func (a *App) ArticleFeedback(ctx context.Context, id string, helpful bool) {
 
 // ---- retrieval for search and the AI assistant ----
 
-var arabicDiacritics = regexp.MustCompile("[ً-ْـ]")
-
 // normalizeText lowercases and folds Arabic letter variants so that, for
 // example, "إشتراك" and "اشتراك" match.
-func normalizeText(s string) string {
-	s = strings.ToLower(s)
-	s = arabicDiacritics.ReplaceAllString(s, "")
-	r := strings.NewReplacer("أ", "ا", "إ", "ا", "آ", "ا", "ة", "ه", "ى", "ي", "ؤ", "و", "ئ", "ي")
-	return r.Replace(s)
-}
+func normalizeText(s string) string { return db.FoldText(s) }
 
 var stopwords = map[string]bool{
 	"the": true, "a": true, "an": true, "is": true, "are": true, "to": true, "of": true, "and": true, "or": true, "in": true,

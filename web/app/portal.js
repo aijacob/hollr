@@ -6,12 +6,12 @@ const T = rtl ? {
   title: "محادثاتك", signin: "سجّل الدخول لمتابعة طلباتك", email: "البريد الإلكتروني", send: "أرسل رابط الدخول",
   sent: "إذا كان بريدك مسجلاً لدينا، ستصلك رسالة برابط الدخول خلال دقيقة.", new: "طلب جديد", subject: "الموضوع", message: "رسالتك",
   submit: "إرسال", reply: "اكتب رداً…", replyBtn: "رد", back: "رجوع", out: "خروج", none: "لا توجد محادثات بعد.", expired: "انتهت صلاحية الرابط. اطلب رابطاً جديداً.",
-  open: "مفتوحة", pending: "بانتظارك", resolved: "تم الحل", you: "أنت",
+  open: "مفتوحة", pending: "بانتظارك", resolved: "تم الحل", you: "أنت", error: "حدث خطأ ما", help: "المساعدة", support: "الدعم",
 } : {
   title: "Your conversations", signin: "Sign in to follow up on your requests", email: "Email", send: "Email me a sign-in link",
   sent: "If we have that email on file, a sign-in link is on its way. It arrives within a minute.", new: "New request", subject: "Subject", message: "Message",
   submit: "Send", reply: "Write a reply…", replyBtn: "Reply", back: "Back", out: "Sign out", none: "No conversations yet.", expired: "That link expired. Request a new one.",
-  open: "Open", pending: "Waiting on you", resolved: "Resolved", you: "You",
+  open: "Open", pending: "Waiting on you", resolved: "Resolved", you: "You", error: "Something went wrong", help: "Help", support: "Support",
 };
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -26,15 +26,18 @@ async function api(path, opts = {}) {
   const res = await fetch("/api/portal" + path, { method: opts.method || "GET", headers: { "Content-Type": "application/json", "X-Hollr": "1" },
     body: opts.body ? JSON.stringify(opts.body) : undefined, credentials: "same-origin" });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) { const e = new Error(data.error || "Error"); e.status = res.status; throw e; }
+  if (!res.ok) {
+    let msg = data.error || T.error;
+    if (rtl) try { msg = (await import("/assets/js/i18n.js")).arabicMessage(data) || T.error; } catch {}
+    const e = new Error(msg); e.status = res.status; throw e; }
   return data;
 }
 let me = null;
 const fmt = (ms) => new Date(ms).toLocaleString(rtl ? "ar" : undefined, { dateStyle: "medium", timeStyle: "short" });
 function shell(...body) {
   return [h("header", { class: "top" }, h("div", { class: "bar" },
-    h("a", { class: "brand", href: "/portal" }, h("i"), me?.workspace || "Support"),
-    me ? h("button", { class: "btn ghost", onclick: async () => { await api("/logout", { method: "POST" }); location.reload(); } }, T.out) : h("a", { class: "brand", href: "/help", style: "font-weight:400;font-size:15px" }, "Help"))),
+    h("a", { class: "brand", href: "/portal" }, h("i"), me?.workspace || T.support),
+    me ? h("button", { class: "btn ghost", onclick: async () => { await api("/logout", { method: "POST" }); location.reload(); } }, T.out) : h("a", { class: "brand", href: "/help", style: "font-weight:400;font-size:15px" }, T.help))),
     h("main", { class: "wrap" }, ...body)];
 }
 function login() {

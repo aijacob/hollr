@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -26,20 +28,55 @@ type Server struct {
 	mux    *http.ServeMux
 	static fs.FS
 	tpl    *templates
+	opts   Options
+	warned sync.Once
+}
+
+// Options are the operator's choices for the HTTP layer.
+type Options struct {
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For is
+	// believed. Loopback always is.
+	TrustedProxies []netip.Prefix
+	// LogRequests writes one line per request.
+	LogRequests bool
+}
+
+// ParseTrustedProxies reads a comma-separated list of addresses and CIDR
+// ranges. "private" stands for every private network.
+func ParseTrustedProxies(list string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, p := range strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' }) {
+		if p == "private" {
+			for _, n := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"} {
+				out = append(out, netip.MustParsePrefix(n))
+			}
+			continue
+		}
+		if ip, err := netip.ParseAddr(p); err == nil {
+			out = append(out, netip.PrefixFrom(ip.Unmap(), ip.Unmap().BitLen()))
+			continue
+		}
+		n, err := netip.ParsePrefix(p)
+		if err != nil {
+			return nil, fmt.Errorf("%q isn't an address or range like 10.0.0.0/8", p)
+		}
+		out = append(out, n.Masked())
+	}
+	return out, nil
 }
 
 const sessionCookie = "hollr_session"
 const portalCookie = "hollr_portal"
 
-func New(app *core.App) *Server {
-	s := &Server{app: app, log: app.Log, mux: http.NewServeMux(), static: web.FS}
+func New(app *core.App, opts Options) *Server {
+	s := &Server{app: app, log: app.Log, mux: http.NewServeMux(), static: web.FS, opts: opts}
 	s.tpl = loadTemplates()
 	s.routes()
 	return s
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.recoverer(s.securityHeaders(s.mux))
+	return s.recoverer(s.resolveClient(s.accessLog(s.securityHeaders(s.mux))))
 }
 
 // ---- helpers ----
@@ -53,37 +90,138 @@ func userFrom(r *http.Request) *core.User {
 	return u
 }
 
-func clientIP(r *http.Request) string {
-	// Only trust proxy headers from a loopback/private hop.
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if !internalIP(host) {
-		return host
-	}
-	// Proxies append the address they saw, so the client controls the left
-	// end of X-Forwarded-For. Walk from the right past our own proxies and
-	// take the first outside address.
-	if xf := r.Header.Values("X-Forwarded-For"); len(xf) > 0 {
-		hops := strings.Split(strings.Join(xf, ","), ",")
-		for i := len(hops) - 1; i >= 0; i-- {
-			hop := strings.TrimSpace(hops[i])
-			if net.ParseIP(hop) == nil {
-				break
-			}
-			if !internalIP(hop) || i == 0 {
-				return hop
-			}
-		}
-	}
-	if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xr) != nil {
-		return xr
-	}
-	return host
+// client is who sent a request, as far as that can be known.
+type client struct {
+	ip string
+	// claimed is the address an untrusted hop on a private network passed on.
+	// It may be a proxy nobody declared, or someone making addresses up.
+	claimed string
 }
 
-func internalIP(s string) bool {
-	ip := net.ParseIP(s)
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+const clientKey ctxKey = 2
+
+func clientFrom(r *http.Request) client {
+	if c, ok := r.Context().Value(clientKey).(client); ok {
+		return c
+	}
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return client{ip: host}
 }
+
+func clientIP(r *http.Request) string { return clientFrom(r).ip }
+
+func (s *Server) resolveClient(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := s.findClient(r)
+		if c.claimed != "" {
+			s.warned.Do(func() {
+				s.log.Warn("requests arrive through a proxy Hollr doesn't trust, so all visitors share one address in rate limits and logs; set HOLLR_TRUSTED_PROXIES to its address or network",
+					"proxy", c.ip)
+			})
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), clientKey, c)))
+	})
+}
+
+func (s *Server) trusts(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, p := range s.opts.TrustedProxies {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// findClient works out the sender's address. Forwarding headers are only
+// believed from a declared proxy. Proxies append the address they saw, so the
+// sender controls the left end of X-Forwarded-For: walk from the right past
+// our own proxies and take the first address that isn't one of them.
+func (s *Server) findClient(r *http.Request) client {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer, err := netip.ParseAddr(host)
+	if err != nil {
+		return client{ip: host}
+	}
+	peer = peer.Unmap()
+	var hops []string
+	if xf := r.Header.Values("X-Forwarded-For"); len(xf) > 0 {
+		hops = strings.Split(strings.Join(xf, ","), ",")
+	}
+	if !s.trusts(peer) {
+		c := client{ip: peer.String()}
+		if peer.IsPrivate() && len(hops) > 0 {
+			if ip, err := netip.ParseAddr(strings.TrimSpace(hops[len(hops)-1])); err == nil {
+				c.claimed = ip.Unmap().String()
+			}
+		}
+		return c
+	}
+	last := peer
+	for i := len(hops) - 1; i >= 0; i-- {
+		ip, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			break
+		}
+		last = ip.Unmap()
+		if !s.trusts(last) {
+			return client{ip: last.String()}
+		}
+	}
+	if len(hops) == 0 {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-IP"))); err == nil {
+			return client{ip: ip.Unmap().String()}
+		}
+	}
+	return client{ip: last.String()}
+}
+
+// accessLog writes one line per request when switched on. One-time links
+// carry their token in the path and query, so those are left out.
+func (s *Server) accessLog(next http.Handler) http.Handler {
+	if !s.opts.LogRequests {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.log.Info("request", "method", r.Method, "path", loggedPath(r.URL.Path), "status", rec.status,
+			"ms", time.Since(start).Milliseconds(), "ip", clientIP(r))
+	})
+}
+
+func loggedPath(p string) string {
+	for _, secret := range []string{"/portal/login/", "/csat/", "/files/"} {
+		if strings.HasPrefix(p, secret) {
+			return secret + "…"
+		}
+	}
+	if len(p) > 200 {
+		p = p[:200]
+	}
+	return p
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusRecorder) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController and WebSocket upgrades reach the
+// connection underneath.
+func (w *statusRecorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func actor(r *http.Request) core.Actor {
 	u := userFrom(r)
@@ -104,7 +242,7 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var ve core.ValidationError
 	switch {
 	case errors.As(err, &ve):
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": ve.Msg})
+		writeJSON(w, http.StatusUnprocessableEntity, errorBody(ve))
 	case errors.Is(err, core.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Not found"})
 	case errors.Is(err, core.ErrForbidden):
@@ -117,6 +255,16 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		s.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Something went wrong on our side"})
 	}
+}
+
+// errorBody carries the message and, for the app's other languages, the
+// untranslated text with its values kept apart.
+func errorBody(ve core.ValidationError) map[string]any {
+	out := map[string]any{"error": ve.Msg}
+	if len(ve.Args) > 0 {
+		out["error_key"], out["error_args"] = ve.Key, ve.Args
+	}
+	return out
 }
 
 func decode(r *http.Request, v any) error {
@@ -283,7 +431,9 @@ func newRateLimiter(perMinute, burst float64) *rateLimiter {
 	return &rateLimiter{b: map[string]*bucket{}, rate: perMinute / 60, burst: burst}
 }
 
-func (l *rateLimiter) allow(key string) bool {
+// allow takes one token from key's bucket, which is scale times the normal
+// size.
+func (l *rateLimiter) allow(key string, scale float64) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -292,10 +442,10 @@ func (l *rateLimiter) allow(key string) bool {
 		if len(l.b) > 50000 {
 			l.b = map[string]*bucket{}
 		}
-		bk = &bucket{tokens: l.burst, last: now}
+		bk = &bucket{tokens: l.burst * scale, last: now}
 		l.b[key] = bk
 	}
-	bk.tokens = min(l.burst, bk.tokens+now.Sub(bk.last).Seconds()*l.rate)
+	bk.tokens = min(l.burst*scale, bk.tokens+now.Sub(bk.last).Seconds()*l.rate*scale)
 	bk.last = now
 	if bk.tokens < 1 {
 		return false
@@ -310,9 +460,21 @@ var publicLimiter = newRateLimiter(60, 20)
 // budget than other public calls: 5 at once, then 20 an hour per address.
 var uploadLimiter = newRateLimiter(20.0/60, 5)
 
+// limitClient spends one request of the sender's budget. Behind a proxy that
+// wasn't declared, each claimed address gets its own budget, and the proxy as
+// a whole ten times that: real visitors aren't lumped together, and making up
+// addresses gains little.
+func limitClient(l *rateLimiter, r *http.Request) bool {
+	c := clientFrom(r)
+	if c.claimed == "" {
+		return l.allow(c.ip, 1)
+	}
+	return l.allow(c.ip+" via", 10) && l.allow(c.ip+" "+c.claimed, 1)
+}
+
 func (s *Server) uploadLimited(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !uploadLimiter.allow(clientIP(r)) {
+		if !limitClient(uploadLimiter, r) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "That's a lot of uploads. Try again in a few minutes."})
 			return
 		}
@@ -322,7 +484,7 @@ func (s *Server) uploadLimited(h http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) limited(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !publicLimiter.allow(clientIP(r)) {
+		if !limitClient(publicLimiter, r) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Slow down a little and try again"})
 			return
 		}

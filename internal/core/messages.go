@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
-	"errors"
 	"html"
 	"io"
 	"mime"
@@ -51,44 +50,6 @@ type Attachment struct {
 
 const MaxUpload = 25 << 20
 
-func (a *App) addMessage(ctx context.Context, conv *Conversation, m Message, attachmentIDs []string) (*Message, error) {
-	m.ID = db.NewID()
-	m.ConversationID = conv.ID
-	m.CreatedAt = db.Now()
-	if m.ContentType == "" {
-		m.ContentType = "text"
-	}
-	if m.Status == "" {
-		m.Status = "sent"
-	}
-	if m.Meta == nil {
-		m.Meta = map[string]any{}
-	}
-	m.Content, m.Translation = cleanText(m.Content), cleanText(m.Translation)
-	if m.ContentType == "html" {
-		m.Content = sanitizeHTML(m.Content)
-	}
-	err := a.DB.Tx(ctx, func(tx *db.Tx) error {
-		_, err := tx.X(ctx, `INSERT INTO messages (id, conversation_id, kind, sender_type, sender_id, content, content_type, translation,
-			translation_lang, status, external_id, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			m.ID, m.ConversationID, m.Kind, m.SenderType, m.SenderID, m.Content, m.ContentType, m.Translation, m.TranslationLang,
-			m.Status, m.ExternalID, mustJSON(m.Meta), m.CreatedAt)
-		if err != nil {
-			return err
-		}
-		for _, aid := range attachmentIDs {
-			if _, err := tx.X(ctx, `UPDATE attachments SET message_id = ? WHERE id = ? AND message_id IS NULL`, m.ID, aid); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return a.GetMessage(ctx, m.ID)
-}
-
 // addActivity writes a system line ("Sara assigned to Omar") into the thread.
 func (a *App) addActivity(ctx context.Context, conv *Conversation, actor Actor, text string) {
 	m, err := a.addMessage(ctx, conv, Message{Kind: "activity", SenderType: actor.Type, SenderID: actor.ID, Content: text}, nil)
@@ -117,6 +78,14 @@ func scanMsg(sc interface{ Scan(...any) error }) (*Message, error) {
 		m.Meta = map[string]any{}
 	}
 	m.Attachments = []Attachment{}
+	if m.SenderName == "" {
+		switch m.Meta["origin"] { // written in Meta's own apps, not in Hollr
+		case "messenger":
+			m.SenderName = "Facebook Page"
+		case "instagram":
+			m.SenderName = "Instagram"
+		}
+	}
 	return &m, nil
 }
 
@@ -150,7 +119,7 @@ func (a *App) ListMessages(ctx context.Context, convID string, includePrivate bo
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*Message
+	out := []*Message{}
 	for rows.Next() {
 		m, err := scanMsg(rows)
 		if err != nil {
@@ -230,50 +199,6 @@ func (a *App) setMessageStatus(ctx context.Context, id, status, errText string) 
 		}
 	}
 }
-
-// sendProgress tracks how many parts (attachments, then the text) of a
-// multi-part message a channel has already delivered, so a retry after a
-// partial failure doesn't send the first parts again.
-type sendProgress struct {
-	a    *App
-	msg  *Message
-	done int
-	last string
-}
-
-func (a *App) progressOf(msg *Message) *sendProgress {
-	p := &sendProgress{a: a, msg: msg}
-	if n, ok := msg.Meta["parts_sent"].(float64); ok {
-		p.done = int(n)
-	}
-	p.last, _ = msg.Meta["parts_last_id"].(string)
-	return p
-}
-
-// sent reports whether part i went out on an earlier attempt.
-func (p *sendProgress) sent(i int) bool { return i < p.done }
-
-// mark records part i as delivered with the channel's id for it.
-func (p *sendProgress) mark(ctx context.Context, i int, extID string) {
-	p.done, p.last = i+1, extID
-	p.msg.Meta["parts_sent"], p.msg.Meta["parts_last_id"] = p.done, extID
-	_, _ = p.a.DB.X(context.WithoutCancel(ctx), `UPDATE messages SET meta = ? WHERE id = ?`, mustJSON(p.msg.Meta), p.msg.ID)
-}
-
-// MarkDelivered updates outgoing messages from channel receipts.
-func (a *App) MarkDelivered(ctx context.Context, externalID, status string) {
-	var id, cur string
-	if a.DB.Row(ctx, `SELECT id, status FROM messages WHERE external_id = ? AND kind = 'outgoing' LIMIT 1`, externalID).Scan(&id, &cur) != nil {
-		return
-	}
-	// Receipts can arrive out of order; a late "delivered" never undoes "read".
-	if receiptRank[status] <= receiptRank[cur] && status != "failed" {
-		return
-	}
-	a.setMessageStatus(ctx, id, status, "")
-}
-
-var receiptRank = map[string]int{"pending": 0, "failed": 0, "sent": 1, "delivered": 2, "read": 3}
 
 // ---- attachments ----
 
@@ -425,69 +350,6 @@ func (a *App) cleanOrphanAttachments(ctx context.Context) {
 		_ = os.Remove(filepath.Join(a.Cfg.DataDir, "uploads", filepath.Clean("/"+it.path)))
 		_, _ = a.DB.X(ctx, `DELETE FROM attachments WHERE id = ?`, it.id)
 	}
-}
-
-// ---- delivery ----
-
-// jobSendMessage hands an outgoing message to its channel.
-func (a *App) jobSendMessage(ctx context.Context, payload json.RawMessage) error {
-	var p struct {
-		MessageID string `json:"message_id"`
-	}
-	if err := json.Unmarshal(payload, &p); err != nil {
-		return nil
-	}
-	msg, err := a.GetMessage(ctx, p.MessageID)
-	if err != nil {
-		return nil // deleted meanwhile
-	}
-	if msg.Status == "sent" || msg.Status == "delivered" || msg.Status == "read" {
-		return nil
-	}
-	conv, err := a.getConv(ctx, msg.ConversationID)
-	if err != nil {
-		return nil
-	}
-	inbox, err := a.GetInbox(ctx, conv.InboxID)
-	if err != nil {
-		return nil
-	}
-	contact, err := a.GetContact(ctx, conv.Contact.ID)
-	if err != nil {
-		return nil
-	}
-	ch, ok := a.channels[inbox.Channel]
-	if !ok {
-		a.setMessageStatus(ctx, msg.ID, "failed", "no channel driver for "+inbox.Channel)
-		return nil
-	}
-	extID, err := ch.Send(ctx, inbox, conv, contact, msg)
-	if err != nil {
-		var perm PermanentError
-		if asPermanent(err, &perm) {
-			a.setMessageStatus(ctx, msg.ID, "failed", perm.Error())
-			return nil
-		}
-		return err
-	}
-	if extID != "" {
-		_, _ = a.DB.X(ctx, `UPDATE messages SET external_id = ? WHERE id = ?`, extID, msg.ID)
-		if conv.ExternalRef == "" {
-			_, _ = a.DB.X(ctx, `UPDATE conversations SET external_ref = ? WHERE id = ?`, extID, conv.ID)
-		}
-	}
-	a.setMessageStatus(ctx, msg.ID, "sent", "")
-	return nil
-}
-
-// PermanentError marks failures that retrying won't fix (bad recipient,
-// 24h WhatsApp window closed ...).
-type PermanentError struct{ Msg string }
-
-func (e PermanentError) Error() string { return e.Msg }
-
-func asPermanent(err error, out *PermanentError) bool {
-	return errors.As(err, out)
 }
 
 // cleanText makes text from outside storable everywhere: Postgres rejects

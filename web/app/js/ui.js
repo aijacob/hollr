@@ -1,5 +1,5 @@
 // Small DOM toolkit: hyperscript, icons, toasts, modals, menus, formatting.
-import { AR } from "./i18n.js";
+import { AR, arabicMessage } from "./i18n.js";
 
 export let lang = "en";
 export function setLang(l) {
@@ -12,6 +12,9 @@ export const t = (s, vars) => {
   if (vars) for (const [k, v] of Object.entries(vars)) out = out.replaceAll("{" + k + "}", v);
   return out;
 };
+
+// serverText gives a message from the server in the interface language.
+export const serverText = (data, key = "error") => (lang === "ar" ? arabicMessage(data, key) : data?.[key]) || "";
 
 export function h(tag, attrs, ...kids) {
   const [name, ...classes] = tag.split(".");
@@ -96,6 +99,11 @@ export function icon(name, size = 18, extra = "") {
 }
 export const channelName = (ch) => t({ livechat: "Website chat", email: "Email", whatsapp: "WhatsApp", instagram: "Instagram", messenger: "Messenger", telegram: "Telegram", api: "API" }[ch] || ch);
 export const channelIcon = (ch, size = 16) => icon({ livechat: "chat", email: "mail", whatsapp: "whatsapp", instagram: "instagram", messenger: "messenger", telegram: "telegram", api: "api" }[ch] || "chat", size);
+
+// A contact's identities are stored per channel, and per Page or account
+// where the same id can mean different people ("messenger:<page id>").
+export const identityChannel = (c) => c.split(":")[0].replace("livechat_user", "livechat").replace("email_unverified", "email");
+export const identityName = (c) => channelName(identityChannel(c)) + (c === "livechat_user" ? " (" + t("signed in") + ")" : c.startsWith("email_unverified") ? " (" + t("not verified") + ")" : "");
 
 // ---- toasts ----
 let toastBox;

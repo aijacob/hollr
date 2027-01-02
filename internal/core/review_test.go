@@ -377,15 +377,15 @@ func TestEmailPartsAndCharsets(t *testing.T) {
 
 func TestHumanRepliesAreNotAutoSubmitted(t *testing.T) {
 	a := testApp(t)
-	human, _ := a.buildMIME("Support", "s@x.test", "", "c@x.test", "Hi", "id@x", nil, "t", "<p>t</p>", nil, false)
+	human, _ := a.buildMIME(mailOut{fromName: "Support", from: "s@x.test", to: "c@x.test", subject: "Hi", msgID: "id@x", text: "t", html: "<p>t</p>"})
 	if strings.Contains(string(human), "Auto-Submitted") {
 		t.Fatal("an agent's reply is marked as automatic")
 	}
-	bot, _ := a.buildMIME("Support", "s@x.test", "", "c@x.test", "Hi", "id@x", nil, "t", "<p>t</p>", nil, true)
+	bot, _ := a.buildMIME(mailOut{fromName: "Support", from: "s@x.test", to: "c@x.test", subject: "Hi", msgID: "id@x", text: "t", html: "<p>t</p>", auto: true})
 	if !strings.Contains(string(bot), "Auto-Submitted: auto-replied") {
 		t.Fatal("automated mail isn't marked")
 	}
-	long, _ := a.buildMIME("Support", "s@x.test", "", "c@x.test", strings.Repeat("مرحبا ", 60), "id@x", nil, "t", "<p>t</p>", nil, false)
+	long, _ := a.buildMIME(mailOut{fromName: "Support", from: "s@x.test", to: "c@x.test", subject: strings.Repeat("مرحبا ", 60), msgID: "id@x", text: "t", html: "<p>t</p>"})
 	for _, l := range strings.Split(string(long), "\r\n") {
 		if len(l) > 998 {
 			t.Fatalf("header line of %d characters", len(l))
@@ -406,7 +406,11 @@ func TestTelegramTokenStaysOutOfErrors(t *testing.T) {
 	c, _ := a.ResolveContact(ctx, "telegram", "42", ContactInput{Name: ptr("A")})
 	conv, _, _ := a.ReceiveMessage(ctx, InboundMessage{Inbox: in, Contact: c, Content: "hi", ExternalID: "tg:42:1"})
 	a.HTTP = &http.Client{Transport: failingTransport{}}
-	_, err := (&telegramChannel{a: a}).Send(ctx, in, conv, c, &Message{Content: "reply", Meta: map[string]any{}})
+	m, err := a.addMessage(ctx, conv, Message{Kind: "outgoing", SenderType: "agent", Content: "reply", Status: "pending"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = (&telegramChannel{a: a}).Send(ctx, in, conv, c, m)
 	if err == nil || strings.Contains(err.Error(), "SECRET") {
 		t.Fatalf("error: %v", err)
 	}
@@ -416,7 +420,7 @@ func TestPollCursorsResetWithTheAccount(t *testing.T) {
 	a := testApp(t)
 	ctx := context.Background()
 	in := makeInbox(t, a, "telegram", map[string]any{"bot_token": "123:abc", "mode": "polling"})
-	a.updateInboxConfig(ctx, in, "last_update_id", 500)
+	a.updateInboxConfig(ctx, in, map[string]any{"last_update_id": 500})
 	in.Config["bot_token"] = "999:new"
 	a.HTTP = &http.Client{Transport: failingTransport{}}
 	if saved, err := a.SaveInbox(ctx, System, *in); saved == nil {

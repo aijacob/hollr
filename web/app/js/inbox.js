@@ -1,6 +1,6 @@
 // The inbox: views, conversation list, thread, composer and details panel.
 import { h, mount, icon, t, toast, menu, picker, closeMenu, avatar, ago, fmtTime, fmtDate, fmtDateTime, until, linkify, channelIcon, modal,
-  confirmDialog, debounce, lang, empty, field, select } from "./ui.js";
+  confirmDialog, debounce, lang, empty, field, select, identityChannel, identityName } from "./ui.js";
 import { S, api, on, go, can, wsSend, setCleanup, inboxById, teamName, userName } from "./main.js";
 
 const st = {
@@ -250,7 +250,8 @@ async function openConv(id, fromRoute) {
     const [d, msgs] = await Promise.all([api("/conversations/" + encodeURIComponent(id)), api("/conversations/" + encodeURIComponent(id) + "/messages")]);
     st.conv = d.conversation; st.contact = d.contact; st.history = d.history || []; st.messages = msgs;
     st.typing = {}; st.viewing = {}; st.visitorTyping = null; st.pending = []; st.mentions = [];
-    st.mode = "reply";
+    st.mode = "reply"; st.proposals = [];
+    st.cc = lastCC();
   } catch (e) {
     mount(els.thread, h("div.thread-empty", h("h3", t("Conversation not found")), h("p.muted", t("It may have been deleted, or you don't have access."))));
     return;
@@ -269,6 +270,14 @@ async function openConv(id, fromRoute) {
   wsSend({ type: "viewing", conversation_id: st.conv.id });
   clearInterval(st.viewTimer);
   st.viewTimer = setInterval(() => { if (st.conv) wsSend({ type: "viewing", conversation_id: st.conv.id }); drawPresence(); }, 20000);
+}
+
+// People the customer last copied stay on the reply, as in any mail app.
+// The agent sees them and can take them off.
+function lastCC() {
+  if (st.conv.channel !== "email") return "";
+  const last = [...st.messages].reverse().find((m) => m.kind === "incoming");
+  return last?.meta?.sender === "verified" ? (last.meta.cc || []).join(", ") : "";
 }
 
 function statusLabel(s) {
@@ -369,7 +378,21 @@ function drawVisitorTyping() {
     st.visitorTyping !== "…" ? h("q", st.visitorTyping) : null] : null);
 }
 
-const statusIcon = { pending: ["clock", "Sending"], sent: ["check", "Sent"], delivered: ["check", "Delivered"], read: ["check", "Read"], failed: ["x", "Not delivered"] };
+const statusIcon = { pending: ["clock", "Sending"], sent: ["check", "Sent"], delivered: ["check", "Delivered"], read: ["check", "Read"], failed: ["x", "Not delivered"],
+  unknown: ["clock", "Not confirmed"], stored: ["check", "Stored for your app to fetch"] };
+
+async function resend(m) {
+  if (m.status === "unknown" && !(await confirmDialog(t("Send this message again?"), t("The channel never confirmed it, so the customer may already have it."), { danger: false, label: t("Send again") }))) return;
+  try { onMessageUpdated({ message: await api(`/messages/${m.id}/retry`, { method: "POST" }) }); }
+  catch (e) { toast(e.message, "error"); }
+}
+
+// Email only: whether the mail server confirmed who wrote this.
+function senderNote(m, note) {
+  if (m.meta?.sender === "failed") return note(".bad", t("This may be forged. {a}'s mail server says it didn't send it.", { a: m.meta.from || "" }));
+  if (m.meta?.sender === "unknown") return note("", t("The sender isn't verified, so this isn't linked to an existing customer."));
+  return null;
+}
 
 function msgNode(m, prev) {
   if (m.kind === "activity") return h("div.activity", h("span", linkify(m.content)), h("time", fmtTime(m.created_at)));
@@ -383,6 +406,8 @@ function msgNode(m, prev) {
   const translated = m.translation && m.translation_lang;
   const rtlText = /[؀-ۿ]/.test(m.content || "");
   const s = statusIcon[m.status];
+  const dir = lang === "ar" ? "rtl" : "ltr"; // notes are in the app's language, whatever the message is in
+  const note = (cls, text, as = dir) => h("small.msg-note" + cls, { dir: as }, text);
   return h("div.msg." + (isNote ? "note" : mine ? "out" : "in") + (grouped ? ".grouped" : "") + (m.sender_type === "bot" ? ".bot" : ""), { "data-id": m.id },
     !grouped ? h("div.msg-head", mine && !isNote ? null : avatar(name, m.sender_avatar, 24), h("b", name),
       m.sender_type === "bot" ? h("span.chip.ai", icon("sparkle", 11), t("AI")) : null,
@@ -393,12 +418,18 @@ function msgNode(m, prev) {
       (m.attachments || []).map(attachmentNode),
       m.meta?.html && !isHTML ? h("button.linkbtn", { onclick: () => viewOriginal(m) }, icon("mail", 13), t("View original email")) : null,
       m.meta?.wa_template ? h("small.muted", t("WhatsApp template")) : null,
+      m.meta?.media === "pending" ? note("", t("Fetching the attachment…")) : null,
+      m.meta?.media === "failed" ? note(".bad", t("An attachment couldn't be fetched from the channel.")) : null,
+      m.meta?.origin ? note(".quiet", t("Sent from Meta's own inbox")) : null,
+      m.meta?.cc?.length ? note(".quiet", "Cc: " + m.meta.cc.join(", "), "ltr") : null,
+      m.meta?.reply_to ? note(".quiet", t("Replies go to {a}, as the sender asked", { a: m.meta.reply_to })) : null,
+      mine ? null : senderNote(m, note),
       m.meta?.via ? h("small.muted", { dir: "auto" }, t("Sent through {a}; the reply address isn't verified", { a: m.meta.via })) : null),
     translated ? h("details.translation", { open: m.kind === "incoming" },
       h("summary", icon("translate", 13), m.kind === "incoming" ? t("Translated to {l}", { l: langName(m.translation_lang) }) : t("You wrote")),
       h("div", { dir: "auto" }, m.translation)) : null,
-    mine && !isNote && s ? h("div.msg-status." + m.status, { title: m.meta?.error || t(s[1]) }, icon(s[0], 12), m.status === "delivered" || m.status === "read" ? icon("check", 12, "second") : null,
-      m.status === "failed" ? h("span", m.meta?.error || t("Not delivered")) : null) : null);
+    mine && !isNote && s ? h("div.msg-status." + m.status, { title: t(m.meta?.error || s[1]) }, icon(s[0], 12), m.status === "delivered" || m.status === "read" ? icon("check", 12, "second") : null,
+      ["failed", "unknown"].includes(m.status) ? [h("span", t(m.meta?.error || s[1])), m._tmp || !can("conversations:reply") ? null : h("button.linkbtn", { onclick: () => resend(m) }, t("Send again"))] : null) : null);
 }
 
 function langName(code) { try { return new Intl.DisplayNames([lang], { type: "language" }).of(code); } catch { return code; } }
@@ -470,7 +501,9 @@ function drawComposer() {
       h("button.ctab" + (st.mode === "note" ? ".active" : ""), { onclick: () => { st.mode = "note"; drawComposer(); st.ta.focus(); } }, icon("note", 14), t("Private note")),
       canTranslate && st.mode === "reply" ? h("label.translate-toggle", { title: t("Your reply is translated before it's sent; you still see what you wrote.") },
         h("input", { type: "checkbox", checked: st.translate, onchange: (e) => (st.translate = e.target.checked) }), icon("translate", 14), t("Send in {l}", { l: langName(custLang) })) : null),
+    c.channel === "email" && st.mode === "reply" ? h("label.cc-row", "Cc", h("input", { value: st.cc || "", dir: "ltr", placeholder: t("Add people by email, separated by commas"), oninput: (e) => (st.cc = e.target.value) })) : null,
     h("div.pending-files", st.pending.map((a, i) => h("span.chip.file", icon("clip", 12), a.filename, h("button", { "aria-label": t("Remove"), onclick: () => { st.pending.splice(i, 1); drawComposer(); } }, "×")))),
+    st.proposals?.length ? h("div.proposals", st.proposals.map(proposalNode)) : null,
     ta, file,
     h("div.compose-bar",
       h("button.iconbtn", { title: t("Attach files"), "aria-label": t("Attach files"), onclick: () => file.click() }, icon("clip")),
@@ -482,6 +515,17 @@ function drawComposer() {
       st.mode === "reply" ? h("button.btn.ghost.sm", { title: t("Send and mark resolved"), onclick: () => send(true) }, t("Send and resolve")) : null,
       sendBtn)));
   autosize(ta);
+}
+
+// What the copilot would like to do. Nothing runs until an agent says so.
+function proposalNode(a) {
+  const drop = () => { st.proposals = st.proposals.filter((x) => x !== a); drawComposer(); };
+  return h("div.proposal", icon("sparkle", 15), h("b", a.label), h("code", { dir: "ltr" }, Object.entries(a.arguments || {}).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n")),
+    h("button.btn.sm.primary", { onclick: async (e) => {
+      const b = e.currentTarget; b.disabled = true;
+      try { const r = await api(`/conversations/${st.conv.id}/ai/actions`, { method: "POST", body: a }); drop(); modal(t("Done: {a}", { a: a.label }), h("div.summary", { dir: "auto" }, r.result)); }
+      catch (x) { toast(x.message, "error"); b.disabled = false; }
+    } }, t("Run it")), h("button.btn.sm", { onclick: drop }, t("Dismiss")));
 }
 
 function autosize(el) { el.style.height = "auto"; el.style.height = Math.min(Math.max(el.scrollHeight, 76), 320) + "px"; }
@@ -539,8 +583,8 @@ function aiMenu(anchor) {
     { header: t("AI copilot") },
     { label: t("Draft a reply"), icon: "sparkle", onClick: async () => {
       busy(true); ta.placeholder = t("Drafting…");
-      try { const r = await api(`/conversations/${st.conv.id}/ai/draft`, { method: "POST", body: { instruction: ta.value.trim().startsWith("!") ? ta.value.slice(1) : "" } }); ta.value = r.content; autosize(ta); ta.focus(); }
-      catch (e) { toast(e.message, "error"); } busy(false); drawComposer();
+      try { const r = await api(`/conversations/${st.conv.id}/ai/draft`, { method: "POST", body: { instruction: ta.value.trim().startsWith("!") ? ta.value.slice(1) : "" } }); if (r.content) st.draft = { ...(st.draft || {}), [st.conv.id]: r.content }; st.proposals = r.actions || []; }
+      catch (e) { toast(e.message, "error"); } busy(false); drawComposer(); st.ta.focus();
     } },
     { label: t("Summarise for a colleague"), icon: "note", onClick: async () => {
       busy(true);
@@ -565,20 +609,37 @@ async function templatePicker() {
   const sel = h("select", list.map((tp, i) => h("option", { value: i }, `${tp.name} (${tp.language})`)));
   const preview = h("pre.tpl-preview");
   const paramsBox = h("div");
+  let values, headerFile;
   const draw = () => {
-    const tp = list[sel.value];
-    const body = (tp.components || []).find((c) => c.type === "BODY")?.text || "";
-    const n = (body.match(/\{\{\d+\}\}/g) || []).length;
-    mount(paramsBox, Array.from({ length: n }, (_, i) => field(t("Value for {{n}}", { n: i + 1 }), h("input", { "data-i": i, oninput: () => upd() }))));
-    const upd = () => { let txt = body; paramsBox.querySelectorAll("input").forEach((x) => (txt = txt.replace(`{{${+x.dataset.i + 1}}}`, x.value || `{{${+x.dataset.i + 1}}}`))); preview.textContent = txt; };
+    const part = (type) => (list[sel.value].components || []).find((c) => c.type === type);
+    const body = part("BODY")?.text || "", head = part("HEADER");
+    const slots = (text) => new Set(text.match(/\{\{\d+\}\}/g) || []).size;
+    values = { params: Array(slots(body)).fill(""), header: Array(head?.format === "TEXT" ? slots(head.text || "") : 0).fill(""), buttons: {} };
+    headerFile = null;
+    const fill = (text, vals) => vals.reduce((s, v, i) => s.replaceAll(`{{${i + 1}}}`, v || `{{${i + 1}}}`), text);
+    const upd = () => { preview.textContent = [head?.format === "TEXT" ? fill(head.text || "", values.header) : "", fill(body, values.params), part("FOOTER")?.text].filter(Boolean).join("\n\n"); };
+    const input = (list, i, label) => field(label, h("input", { oninput: (e) => { list[i] = e.target.value; upd(); } }));
+    const fileNote = h("span.muted.small");
+    mount(paramsBox,
+      values.header.map((_, i) => input(values.header, i, t("Value for the header"))),
+      ["IMAGE", "VIDEO", "DOCUMENT"].includes(head?.format) ? field(t("Header file"), h("input", { type: "file", accept: { IMAGE: "image/jpeg,image/png", VIDEO: "video/mp4", DOCUMENT: "application/pdf" }[head.format], onchange: async (e) => {
+        if (!e.target.files[0]) return;
+        const fd = new FormData(); fd.append("file", e.target.files[0]);
+        try { headerFile = (await api("/uploads", { method: "POST", form: fd })).id; fileNote.textContent = t("Uploaded"); } catch (x) { toast(x.message, "error"); }
+      } })) : null, fileNote,
+      values.params.map((_, i) => input(values.params, i, t("Value for {{n}}", { n: i + 1 }))),
+      (part("BUTTONS")?.buttons || []).map((b, i) => b.type === "URL" && /\{\{1\}\}/.test(b.url || "") ? field(t("End of the link on “{b}”", { b: b.text }), h("input", { dir: "ltr", oninput: (e) => (values.buttons[i] = e.target.value) }), b.url) : null));
     upd();
   };
   sel.onchange = draw; draw();
   modal(t("Send a WhatsApp template"), [h("p.muted", t("Outside WhatsApp's 24-hour window you can only send an approved template.")), field(t("Template"), sel), paramsBox, preview], {
     actions: [{ label: t("Cancel") }, { label: t("Send template"), primary: true, onClick: async () => {
       const tp = list[sel.value];
+      const needsFile = ["IMAGE", "VIDEO", "DOCUMENT"].includes((tp.components || []).find((c) => c.type === "HEADER")?.format);
+      if (needsFile && !headerFile) throw new Error(t("Add the header file first"));
+      if ([...values.params, ...values.header].some((v) => !v.trim())) throw new Error(t("Fill in every value"));
       await api(`/conversations/${st.conv.id}/whatsapp-template`, { method: "POST", body: { name: tp.name, language: tp.language,
-        params: [...paramsBox.querySelectorAll("input")].map((x) => x.value), preview: preview.textContent } });
+        ...values, header_file: headerFile || "", preview: preview.textContent } });
     } }] });
 }
 
@@ -594,7 +655,8 @@ async function send(resolve) {
   if (!content && !st.pending.length) return;
   const c = st.conv;
   const body = { content, private: st.mode === "note", attachments: st.pending.map((a) => a.id), mentions: st.mentions,
-    translate: st.mode === "reply" && st.translate && S.boot.ai.translate };
+    translate: st.mode === "reply" && st.translate && S.boot.ai.translate,
+    cc: c.channel === "email" && st.mode === "reply" ? (st.cc || "").split(/[\s,;]+/).filter(Boolean) : undefined };
   const tmp = { id: "tmp" + Date.now(), _tmp: true, kind: body.private ? "note" : "outgoing", sender_type: "agent", sender_id: S.me.id, sender_name: S.me.name,
     content, attachments: st.pending.slice(), status: "pending", created_at: Date.now(), meta: {} };
   if (!body.translate) st.messages.push(tmp);
@@ -627,7 +689,7 @@ function drawDetails() {
   const inline = (label, value, key, type = "text") => h("div.kv", h("span.k", label),
     editable ? h("input.inline-edit", { type, value: value || "", placeholder: "—", "aria-label": label,
       onchange: (e) => saveContact({ [key]: e.target.value }) }) : h("span.v", value || "—"));
-  const ident = (ct.identities || []).map((i) => h("span.chip.plain", { title: i.external_id }, channelIcon(i.channel.split(":")[0].replace("livechat_user", "livechat"), 12), i.channel.replace("livechat_user", "verified")));
+  const ident = (ct.identities || []).map((i) => h("span.chip.plain", { title: i.external_id }, channelIcon(identityChannel(i.channel), 12), identityName(i.channel)));
   mount(els.details,
     h("button.iconbtn.d-close", { "aria-label": t("Close"), onclick: () => { st.showDetails = false; localStorage.setItem("hollr.details", "0"); els.details.classList.add("hidden"); drawHeader(); } }, icon("x")),
     h("section.d-card.d-contact",

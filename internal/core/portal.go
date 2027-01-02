@@ -35,7 +35,10 @@ func (a *App) RequestPortalLink(ctx context.Context, email, ip string) error {
 		return Invalid("Too many requests. Try again in a few minutes.")
 	}
 	var cid string
-	if a.DB.Row(ctx, `SELECT id FROM contacts WHERE email = ? AND merged_into = '' AND blocked = 0 LIMIT 1`, email).Scan(&cid) != nil {
+	// Prefer the contact whose address is proven over one that only typed it.
+	if a.DB.Row(ctx, `SELECT id FROM contacts WHERE email = ? AND merged_into = '' AND blocked = 0
+		ORDER BY CASE WHEN EXISTS (SELECT 1 FROM contact_identities i WHERE i.contact_id = contacts.id AND i.channel = 'email') THEN 0
+			WHEN EXISTS (SELECT 1 FROM contact_identities i WHERE i.contact_id = contacts.id AND i.channel = 'email_unverified') THEN 2 ELSE 1 END, created_at LIMIT 1`, email).Scan(&cid) != nil {
 		return nil
 	}
 	token := randToken(24)
@@ -49,8 +52,7 @@ func (a *App) RequestPortalLink(ctx context.Context, email, ip string) error {
 	body := fmt.Sprintf(`<p>Hi,</p><p>Use this link to sign in to your %s support portal. It works once and expires in 20 minutes.</p>
 <p><a href="%s" style="display:inline-block;padding:10px 18px;background:%s;color:#fff;border-radius:8px;text-decoration:none">Sign in</a></p>
 <p style="color:#666;font-size:13px">If you didn't ask for this, you can ignore this email.</p>`, html.EscapeString(g.Name), link, g.Accent)
-	a.Enqueue(ctx, "email_notify", map[string]string{"to": email, "subject": "Your sign-in link for " + g.Name, "html": body}, 0)
-	return nil
+	return a.Enqueue(ctx, "email_notify", map[string]string{"to": email, "subject": "Your sign-in link for " + g.Name, "html": body}, 0)
 }
 
 // ExchangePortalLogin swaps a one-time login token for a session token.
@@ -126,7 +128,7 @@ func (a *App) PortalReply(ctx context.Context, c *Contact, convID, content strin
 	if err != nil {
 		return nil, err
 	}
-	_, msg, err := a.appendIncoming(ctx, conv, false, InboundMessage{Inbox: inbox, Contact: c, Content: content, Attachments: attachments,
+	_, msg, err := a.storeIncoming(ctx, conv, InboundMessage{Inbox: inbox, Contact: c, Content: content, Attachments: attachments,
 		Meta: map[string]any{"via": "portal"}})
 	return msg, err
 }
@@ -152,11 +154,7 @@ func (a *App) PortalNewConversation(ctx context.Context, c *Contact, subject, co
 	if strings.TrimSpace(content) == "" {
 		return nil, Invalid("Describe what you need help with")
 	}
-	conv, err := a.createConversation(ctx, inbox, c, orDefault(strings.TrimSpace(subject), truncate(content, 80)), "", "open")
-	if err != nil {
-		return nil, err
-	}
-	conv, _, err = a.appendIncoming(ctx, conv, true, InboundMessage{Inbox: inbox, Contact: c, Content: content, Attachments: attachments,
-		Meta: map[string]any{"via": "portal"}})
+	conv, _, err := a.storeIncoming(ctx, nil, InboundMessage{Inbox: inbox, Contact: c, Content: content, Attachments: attachments,
+		Subject: orDefault(strings.TrimSpace(subject), truncate(content, 80)), Meta: map[string]any{"via": "portal"}})
 	return conv, err
 }

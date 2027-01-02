@@ -13,14 +13,25 @@ const T = {
     continue: "Continue the conversation", search: "Search for help", type: "Write a message…", send: "Send", name: "Your name", email: "Email",
     email_hint: "So we can follow up if you leave", go: "Start chat", rate: "How did we do?", thanks: "Thanks for your rating!",
     close: "Close", back: "Back", attach: "Attach a file", powered: "Powered by Hollr", ai: "AI assistant", failed: "Not delivered. Tap to retry.",
-    offline_notice: "The team is away right now. Leave a message and we'll reply by email.", today: "Today" },
+    offline_notice: "The team is away right now. Leave a message and we'll reply by email.", today: "Today", error: "Something went wrong", big: "Files can be at most 25 MB",
+    thread: "Conversation", remove: "Remove", typing: "Typing" },
   ar: { online: "عادةً نرد خلال دقائق", offline: "سنعود إليك قريباً", start: "أرسل لنا رسالة", start_sub: "اسأل عن أي شيء",
     continue: "تابع المحادثة", search: "ابحث عن مساعدة", type: "اكتب رسالة…", send: "إرسال", name: "اسمك", email: "البريد الإلكتروني",
     email_hint: "لنتمكن من الرد عليك إذا غادرت", go: "ابدأ المحادثة", rate: "كيف كانت تجربتك؟", thanks: "شكراً على تقييمك!",
     close: "إغلاق", back: "رجوع", attach: "إرفاق ملف", powered: "مدعوم من Hollr", ai: "مساعد ذكي", failed: "لم تُرسل. اضغط لإعادة المحاولة.",
-    offline_notice: "الفريق غير متاح الآن. اترك رسالة وسنرد عليك عبر البريد.", today: "اليوم" },
+    offline_notice: "الفريق غير متاح الآن. اترك رسالة وسنرد عليك عبر البريد.", today: "اليوم", error: "حدث خطأ ما", big: "الحد الأقصى لحجم الملف 25 ميجابايت",
+    thread: "المحادثة", remove: "إزالة", typing: "يكتب الآن" },
 };
 const t = (k) => (T[locale] || T.en)[k] || T.en[k];
+
+// Messages from the server are English; the Arabic ones live in the app's
+// dictionary, fetched only when there is an error to show.
+async function serverError(data) {
+  if (locale === "ar") {
+    try { return (await import("/assets/js/i18n.js")).arabicMessage(data) || t("error"); } catch {}
+  }
+  return data.error || t("error");
+}
 
 const state = { cfg: null, contact: null, convId: "", messages: [], view: "home", typing: false, pending: [], articles: [], sending: false, rated: {} };
 const root = document.getElementById("w");
@@ -54,7 +65,7 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "Something went wrong");
+  if (!res.ok) throw new Error(await serverError(data));
   return data;
 }
 
@@ -191,7 +202,7 @@ function renderForm() {
 
 let threadEl, composeEl;
 function renderChat() {
-  threadEl = h("div", { class: "thread", role: "log", "aria-label": "Conversation" });
+  threadEl = h("div", { class: "thread", role: "log", "aria-label": t("thread") });
   const ta = h("textarea", { rows: "1", placeholder: t("type"), "aria-label": t("type"),
     oninput: (e) => { autosize(e.target); sendBtn.disabled = !e.target.value.trim() && !state.pending.length; sendTyping(e.target.value); },
     onkeydown: (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(ta); } } });
@@ -226,7 +237,7 @@ function renderThread(scroll) {
       m._failed ? h("button", { class: "t", style: "border:0;background:none;color:#B42318;cursor:pointer", onclick: () => retry(m) }, t("failed")) : null);
     items.push(bubble);
   }
-  if (state.typing) items.push(h("div", { class: "typing", "aria-label": "typing" }, h("i"), h("i"), h("i")));
+  if (state.typing) items.push(h("div", { class: "typing", "aria-label": t("typing") }, h("i"), h("i"), h("i")));
   threadEl.replaceChildren(...items);
   if (scroll) threadEl.scrollTop = threadEl.scrollHeight;
 }
@@ -271,12 +282,12 @@ function sendTyping(text) {
 
 async function upload(file) {
   if (!file) return;
-  if (file.size > 25 * 1024 * 1024) { alert("Files can be at most 25 MB"); return; }
+  if (file.size > 25 * 1024 * 1024) { alert(t("big")); return; }
   const fd = new FormData(); fd.append("file", file);
   try {
     const res = await fetch(`/api/widget/${encodeURIComponent(inbox)}/uploads`, { method: "POST", headers: { "X-Visitor-Token": token, "X-Hollr": "1" }, body: fd });
-    const at = await res.json();
-    if (!res.ok) throw new Error(at.error);
+    const at = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(await serverError(at));
     state.pending.push(at); renderPending(); state.sendBtn.disabled = false;
   } catch (e) { alert(e.message); }
 }
@@ -285,7 +296,7 @@ function renderPending() {
   const box = composeEl?.querySelector(".pending");
   if (!box) return;
   box.replaceChildren(...state.pending.map((a, i) => h("span", { class: "chip" }, a.filename,
-    h("button", { "aria-label": "Remove", onclick: () => { state.pending.splice(i, 1); renderPending(); } }, "×"))));
+    h("button", { "aria-label": t("remove"), onclick: () => { state.pending.splice(i, 1); renderPending(); } }, "×"))));
 }
 
 async function send(ta) {

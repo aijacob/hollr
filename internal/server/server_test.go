@@ -17,13 +17,18 @@ func TestClientIPIgnoresSpoofedForwardedFor(t *testing.T) {
 		{"office client behind proxy", "127.0.0.1:5000", "192.168.1.20", "192.168.1.20"},
 		{"no header behind proxy", "127.0.0.1:5000", "", "127.0.0.1"},
 	}
+	proxies, err := ParseTrustedProxies("10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{opts: Options{TrustedProxies: proxies}}
 	for _, c := range cases {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.RemoteAddr = c.remote
 		if c.xff != "" {
 			r.Header.Set("X-Forwarded-For", c.xff)
 		}
-		if got := clientIP(r); got != c.want {
+		if got := s.findClient(r).ip; got != c.want {
 			t.Errorf("%s: got %s want %s", c.name, got, c.want)
 		}
 	}

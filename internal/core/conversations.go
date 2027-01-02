@@ -237,11 +237,12 @@ func (a *App) ListConversations(ctx context.Context, u *User, f ConvFilter) ([]*
 		args = append(args, f.Tag)
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
-		like := db.Contains(q)
-		lk := a.DB.Like
-		cond := `(` + lk("ct.name") + ` OR ` + lk("ct.email") + ` OR ` + lk("ct.phone") + ` OR ` + lk("c.subject") + `
-			OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.kind <> 'activity' AND (` + lk("m.content") + ` OR ` + lk("m.translation") + `))`
-		args = append(args, like, like, like, like, like, like)
+		// Names and text match whichever way Arabic letters were typed.
+		like, fold := db.Contains(q), db.Contains(db.FoldText(q))
+		lk, fl := a.DB.Like, a.DB.FoldLike
+		cond := `(` + fl("ct.name") + ` OR ` + lk("ct.email") + ` OR ` + lk("ct.phone") + ` OR ` + fl("c.subject") + `
+			OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.kind <> 'activity' AND (` + fl("m.content") + ` OR ` + fl("m.translation") + `))`
+		args = append(args, fold, like, like, fold, fold, fold)
 		if n, err := strconv.ParseInt(strings.TrimPrefix(q, "#"), 10, 64); err == nil {
 			cond += ` OR c.number = ?`
 			args = append(args, n)
@@ -325,9 +326,10 @@ type InboundMessage struct {
 	ReplyTo     []string
 	Attachments []string // attachment ids already saved
 	Meta        map[string]any
-	// Unverified marks a sender identity taken from an unauthenticated
-	// header (email Reply-To); such a message always starts a new thread.
-	Unverified bool
+	// Sender is how far an email's sender was verified; see emailSender.
+	Sender emailSender
+	// NoAI keeps the assistant out of a new conversation (a forged sender).
+	NoAI bool
 }
 
 // nextNumber hands out conversation numbers from a counter row. Updating
@@ -339,12 +341,13 @@ func (a *App) nextNumber(ctx context.Context, tx *db.Tx) (int64, error) {
 	return n, err
 }
 
-func (a *App) createConversation(ctx context.Context, inbox *Inbox, contact *Contact, subject, ref string, status string) (*Conversation, error) {
-	id := db.NewID()
-	now := db.Now()
-	if status == "" {
-		status = "open"
+// insertConversation writes a conversation row and returns its id.
+func (a *App) insertConversation(ctx context.Context, tx *db.Tx, inbox *Inbox, contact *Contact, subject, ref, status string, aiActive bool) (string, error) {
+	n, err := a.nextNumber(ctx, tx)
+	if err != nil {
+		return "", err
 	}
+	id, now := db.NewID(), db.Now()
 	var team any
 	if inbox.TeamID != "" {
 		team = inbox.TeamID
@@ -353,16 +356,19 @@ func (a *App) createConversation(ctx context.Context, inbox *Inbox, contact *Con
 	if lang == "" {
 		lang = inbox.Language
 	}
+	_, err = tx.X(ctx, `INSERT INTO conversations (id, number, inbox_id, contact_id, subject, status, team_id, language, external_ref,
+		ai_active, created_at, updated_at, last_message_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, n, inbox.ID, contact.ID, truncate(cleanText(subject), 250), status, team, lang, ref, b2i(aiActive), now, now, now)
+	return id, err
+}
+
+// createConversation opens a conversation that no customer message started.
+func (a *App) createConversation(ctx context.Context, inbox *Inbox, contact *Contact, subject, ref string, status string) (*Conversation, error) {
+	var id string
 	var err error
 	for attempt := 0; attempt < 4; attempt++ {
 		err = a.DB.Tx(ctx, func(tx *db.Tx) error {
-			n, err := a.nextNumber(ctx, tx)
-			if err != nil {
-				return err
-			}
-			_, err = tx.X(ctx, `INSERT INTO conversations (id, number, inbox_id, contact_id, subject, status, team_id, language, external_ref,
-				ai_active, created_at, updated_at, last_message_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, n, inbox.ID, contact.ID, truncate(cleanText(subject), 250), status, team, lang, ref, b2i(inbox.AIEnabled && a.AI().Enabled), now, now, now)
+			id, err = a.insertConversation(ctx, tx, inbox, contact, subject, ref, orDefault(status, "open"), inbox.AIEnabled && a.AI().Enabled)
 			return err
 		})
 		if err == nil || !isUnique(err) {
@@ -384,38 +390,7 @@ func (a *App) createConversation(ctx context.Context, inbox *Inbox, contact *Con
 func (a *App) findThread(ctx context.Context, in InboundMessage) (*Conversation, error) {
 	var id string
 	if in.Inbox.Channel == "email" {
-		if in.Unverified {
-			// The sender is only claimed (Reply-To): start a new thread
-			// rather than trust references to an existing one.
-			return nil, ErrNotFound
-		}
-		refs := append([]string{in.ThreadRef}, in.ReplyTo...)
-		for _, r := range refs {
-			if r == "" {
-				continue
-			}
-			if a.DB.Row(ctx, `SELECT c.id FROM conversations c WHERE c.inbox_id = ? AND c.external_ref = ? LIMIT 1`, in.Inbox.ID, r).Scan(&id) == nil {
-				break
-			}
-			if a.DB.Row(ctx, `SELECT m.conversation_id FROM messages m JOIN conversations c ON c.id = m.conversation_id
-				WHERE c.inbox_id = ? AND m.external_id = ? LIMIT 1`, in.Inbox.ID, r).Scan(&id) == nil {
-				break
-			}
-		}
-		if id == "" && !in.Unverified {
-			// Fallback: "[#1042]" in the subject.
-			if i := strings.Index(in.Subject, "[#"); i >= 0 {
-				if j := strings.Index(in.Subject[i:], "]"); j > 2 {
-					if n, err := strconv.ParseInt(in.Subject[i+2:i+j], 10, 64); err == nil {
-						_ = a.DB.Row(ctx, `SELECT id FROM conversations WHERE number = ? AND contact_id = ?`, n, in.Contact.ID).Scan(&id)
-					}
-				}
-			}
-		}
-		if id == "" {
-			return nil, ErrNotFound
-		}
-		return a.getConv(ctx, id)
+		return a.findEmailThread(ctx, in)
 	}
 	// Chat channels: the contact's most recent conversation in this inbox
 	// continues unless it was resolved more than a day ago.
@@ -443,93 +418,24 @@ func (a *App) ReceiveMessage(ctx context.Context, in InboundMessage) (*Conversat
 			in.Inbox.ID, in.ExternalID).Scan(&dup) == nil {
 			return nil, nil, nil // already have it (webhook retry)
 		}
-		// The key also holds across several instances sharing a database.
-		res, err := a.DB.X(ctx, `INSERT INTO inbound_seen (inbox_id, external_id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
-			in.Inbox.ID, in.ExternalID, db.Now())
-		if err != nil {
-			return nil, nil, err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil, nil, nil
-		}
-		conv, msg, err := a.receive(ctx, in)
-		if err != nil {
-			// Let the channel's retry deliver it again.
-			_, _ = a.DB.X(context.WithoutCancel(ctx), `DELETE FROM inbound_seen WHERE inbox_id = ? AND external_id = ?`, in.Inbox.ID, in.ExternalID)
-		}
-		return conv, msg, err
 	}
-	return a.receive(ctx, in)
+	conv, msg, err := a.receive(ctx, in)
+	if errors.Is(err, errDuplicate) {
+		return nil, nil, nil
+	}
+	return conv, msg, err
 }
 
 func (a *App) receive(ctx context.Context, in InboundMessage) (*Conversation, *Message, error) {
 	conv, err := a.findThread(ctx, in)
-	created := false
 	if errors.Is(err, ErrNotFound) {
-		ref := in.ThreadRef
-		if ref == "" {
-			ref = in.ExternalID
-		}
-		subject := in.Subject
-		if subject == "" {
-			subject = truncate(in.Content, 80)
-		}
-		conv, err = a.createConversation(ctx, in.Inbox, in.Contact, subject, ref, "open")
-		created = true
-	}
-	if err != nil {
+		conv = nil
+		in.ThreadRef = orDefault(in.ThreadRef, in.ExternalID)
+		in.Subject = orDefault(in.Subject, truncate(in.Content, 80))
+	} else if err != nil {
 		return nil, nil, err
 	}
-	return a.appendIncoming(ctx, conv, created, in)
-}
-
-// appendIncoming records a customer message on a known conversation and runs
-// every side effect: reopen, SLA, automations, assignment, AI, translation.
-func (a *App) appendIncoming(ctx context.Context, conv *Conversation, created bool, in InboundMessage) (*Conversation, *Message, error) {
-	msg, err := a.addMessage(ctx, conv, Message{
-		Kind: "incoming", SenderType: "contact", SenderID: in.Contact.ID, Content: in.Content,
-		ContentType: in.ContentType, ExternalID: in.ExternalID, Meta: in.Meta,
-	}, in.Attachments)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	now := db.Now()
-	reopened := false
-	cat := a.statusCategory(ctx, conv.Status)
-	if cat == "resolved" || cat == "pending" || conv.Status == "snoozed" {
-		reopened = cat == "resolved"
-		conv.Status = "open"
-		conv.SnoozedUntil = 0
-	}
-	waiting := conv.WaitingSince
-	if waiting == 0 {
-		waiting = now
-	}
-	_, err = a.DB.X(ctx, `UPDATE conversations SET status = ?, snoozed_until = ?, waiting_since = ?, last_message_at = ?, last_preview = ?,
-		resolved_at = CASE WHEN ? = 1 THEN 0 ELSE resolved_at END, updated_at = ? WHERE id = ?`,
-		conv.Status, conv.SnoozedUntil, waiting, now, truncate(previewOf(msg), 140), b2i(reopened), now, conv.ID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if reopened {
-		a.addActivity(ctx, conv, System, "Reopened by a new message from the customer")
-		a.applySLA(ctx, conv, true)
-	}
-	conv, _ = a.getConv(ctx, conv.ID)
-
-	if created {
-		a.emit(ctx, "conversation.created", conv, msg, nil)
-		a.autoAssign(ctx, conv)
-		conv, _ = a.getConv(ctx, conv.ID)
-	}
-	a.emit(ctx, "message.created", conv, msg, nil)
-
-	if conv.AssigneeID != "" {
-		a.Notify(ctx, conv.AssigneeID, "message", conv.Contact.displayName()+" replied", previewOf(msg), conv.ID)
-	}
-	a.afterInbound(ctx, conv, msg)
-	return conv, msg, nil
+	return a.storeIncoming(ctx, conv, in)
 }
 
 func (c ContactLite) displayName() string {
@@ -548,10 +454,10 @@ func (c ContactLite) displayName() string {
 func (a *App) afterInbound(ctx context.Context, conv *Conversation, msg *Message) {
 	ai := a.AI()
 	if ai.Enabled && ai.AutoTranslate && strings.TrimSpace(msg.Content) != "" {
-		a.Enqueue(ctx, "translate", map[string]string{"message_id": msg.ID}, 0)
+		_ = a.Enqueue(ctx, "translate", map[string]string{"message_id": msg.ID}, 0)
 	}
 	if conv.AIActive && ai.Enabled && ai.AssistantEnabled {
-		a.Enqueue(ctx, "ai_reply", map[string]string{"conversation_id": conv.ID, "message_id": msg.ID}, 0)
+		_ = a.Enqueue(ctx, "ai_reply", map[string]string{"conversation_id": conv.ID, "message_id": msg.ID}, 0)
 	}
 }
 
@@ -574,6 +480,9 @@ func (a *App) StartConversation(ctx context.Context, u *User, ip, inboxID, conta
 	}
 	if inbox.Channel == "whatsapp" && a.ContactExternalID(ctx, contactID, "whatsapp") == "" && contact.Phone == "" {
 		return nil, Invalid("This contact has no phone number")
+	}
+	if !u.Can("conversations:reply") {
+		return nil, ErrForbidden
 	}
 	conv, err := a.createConversation(ctx, inbox, contact, subject, "", "pending")
 	if err != nil {
@@ -599,6 +508,7 @@ type ReplyInput struct {
 	Attachments []string `json:"attachments"`
 	Translate   bool     `json:"translate"` // translate into the customer's language before sending
 	Mentions    []string `json:"mentions"`
+	CC          []string `json:"cc"` // email only: also send the reply to these addresses
 }
 
 func (a *App) Reply(ctx context.Context, u *User, ip, convID string, in ReplyInput) (*Message, error) {
@@ -635,48 +545,67 @@ func (a *App) Reply(ctx context.Context, u *User, ip, convID string, in ReplyInp
 			m.Content = translated
 		}
 	}
-	msg, err := a.addMessage(ctx, conv, m, in.Attachments)
-	if err != nil {
-		return nil, err
-	}
-
-	if !in.Private {
-		now := db.Now()
-		first := conv.FirstResponseAt
-		if first == 0 && senderType == "agent" {
-			first = now
-		}
-		status := conv.Status
-		if a.statusCategory(ctx, status) == "resolved" {
-			status = "open"
-		}
-		assignee := conv.AssigneeID
-		if assignee == "" && senderType == "agent" {
-			assignee = u.ID
-		}
-		var asg any
-		if assignee != "" {
-			asg = assignee
-		}
-		_, err = a.DB.X(ctx, `UPDATE conversations SET first_response_at = ?, waiting_since = 0, last_message_at = ?, last_preview = ?,
-			status = ?, assignee_id = ?, updated_at = ? WHERE id = ?`, first, now, truncate(previewOf(msg), 140), status, asg, now, conv.ID)
+	if !in.Private && conv.Channel == "email" {
+		cc, err := a.replyCC(ctx, conv, in.CC)
 		if err != nil {
 			return nil, err
 		}
-		if conv.AssigneeID == "" && assignee == u.ID {
-			a.addActivity(ctx, conv, UserActor(u, ip), u.Name+" self-assigned by replying")
+		if len(cc) > 0 {
+			m.Meta = map[string]any{"cc": cc}
 		}
-		if senderType == "agent" && conv.AIActive {
-			// A human stepped in; the assistant stands down.
-			_, _ = a.DB.X(ctx, `UPDATE conversations SET ai_active = 0 WHERE id = ?`, conv.ID)
+	}
+	var msg *Message
+	if in.Private {
+		if msg, err = a.addMessage(ctx, conv, m, in.Attachments); err != nil {
+			return nil, err
 		}
-		a.Enqueue(ctx, "send_message", map[string]string{"message_id": msg.ID}, 0)
-	} else {
 		a.notifyMentions(ctx, u, conv, msg, in.Mentions)
+	} else {
+		msg, err = a.storeOutgoing(ctx, conv, m, in.Attachments, func(tx *db.Tx, m *Message) error {
+			return a.markAnswered(ctx, tx, conv, m, u)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if senderType == "agent" {
+			if conv.AssigneeID == "" {
+				a.addActivity(ctx, conv, UserActor(u, ip), u.Name+" self-assigned by replying")
+			}
+			a.recordLateAnswer(ctx, conv, msg.CreatedAt)
+		}
 	}
 	conv, _ = a.getConv(ctx, conv.ID)
 	a.emit(ctx, "message.created", conv, msg, nil)
 	return msg, nil
+}
+
+// markAnswered updates the conversation for a reply by an agent or a bot
+// user: the customer isn't waiting any more, a resolved conversation is open
+// again, and the first answer and who gave it are recorded.
+func (a *App) markAnswered(ctx context.Context, tx *db.Tx, conv *Conversation, m *Message, u *User) error {
+	first, responder := int64(0), ""
+	var assignee any
+	if m.SenderType == "agent" {
+		first, responder, assignee = m.CreatedAt, m.SenderID, m.SenderID
+	}
+	status, reopened := conv.Status, a.statusCategory(ctx, conv.Status) == "resolved"
+	if reopened {
+		status = "open"
+		if err := closeResolutions(ctx, tx.X, conv.ID, m.CreatedAt); err != nil {
+			return err
+		}
+	}
+	_, err := tx.X(ctx, `UPDATE conversations SET
+		first_responder_id = CASE WHEN first_response_at = 0 THEN ? ELSE first_responder_id END,
+		first_response_at = CASE WHEN first_response_at = 0 THEN ? ELSE first_response_at END,
+		waiting_since = 0, last_message_at = ?, last_preview = ?, status = ?,
+		resolved_at = CASE WHEN ? = 1 THEN 0 ELSE resolved_at END,
+		assignee_id = COALESCE(assignee_id, ?),
+		ai_active = CASE WHEN ? = 1 THEN 0 ELSE ai_active END, updated_at = ? WHERE id = ?`,
+		responder, first, m.CreatedAt, truncate(previewOf(m), 140), status, b2i(reopened), assignee,
+		b2i(m.SenderType == "agent"), // a human stepped in; the assistant stands down
+		m.CreatedAt, conv.ID)
+	return err
 }
 
 func (a *App) notifyMentions(ctx context.Context, u *User, conv *Conversation, msg *Message, mentions []string) {
@@ -870,6 +799,15 @@ func (a *App) UpdateConversation(ctx context.Context, u *User, actor Actor, id s
 			return nil, err
 		}
 	}
+	if wasResolved, isResolved := a.statusCategory(ctx, before.Status) == "resolved", a.statusCategory(ctx, conv.Status) == "resolved"; wasResolved != isResolved {
+		now := db.Now()
+		if isResolved {
+			_ = openResolution(ctx, a.DB.X, conv.ID, conv.AssigneeID, now)
+			a.recordLateResolve(ctx, &before, now)
+		} else {
+			_ = closeResolutions(ctx, a.DB.X, conv.ID, now)
+		}
+	}
 	for _, t := range up.AddTags {
 		t = normTag(t)
 		if t == "" || slices.Contains(conv.Tags, t) {
@@ -946,7 +884,28 @@ func (a *App) DeleteConversation(ctx context.Context, u *User, ip, id string) er
 func (a *App) MarkRead(ctx context.Context, u *User, convID string) error {
 	_, err := a.DB.X(ctx, `INSERT INTO conversation_participants (conversation_id, user_id, last_read_at) VALUES (?, ?, ?)
 		ON CONFLICT (conversation_id, user_id) DO UPDATE SET last_read_at = excluded.last_read_at`, convID, u.ID, db.Now())
+	if err == nil {
+		a.tellWhatsAppRead(ctx, convID)
+	}
 	return err
+}
+
+// tellWhatsAppRead queues a read receipt for the latest customer message of
+// a WhatsApp conversation, if its inbox sends them.
+func (a *App) tellWhatsAppRead(ctx context.Context, convID string) {
+	conv, err := a.getConv(ctx, convID)
+	if err != nil || conv.Channel != "whatsapp" {
+		return
+	}
+	inbox, err := a.GetInbox(ctx, conv.InboxID)
+	if err != nil || inbox.Config["send_read_receipts"] != true {
+		return
+	}
+	var wamid string
+	_ = a.DB.Row(ctx, `SELECT external_id FROM messages WHERE conversation_id = ? AND kind = 'incoming' ORDER BY created_at DESC LIMIT 1`, convID).Scan(&wamid)
+	if ok, _ := a.noted.allow("read:"+wamid, 24*time.Hour); wamid != "" && ok {
+		_ = a.Enqueue(ctx, "wa_read", map[string]string{"inbox_id": inbox.ID, "wamid": wamid}, 0)
+	}
 }
 
 // ---- the event pipeline ----
@@ -990,7 +949,7 @@ func (a *App) onResolved(ctx context.Context, conv *Conversation) {
 		return
 	}
 	delay := time.Duration(a.General().CSATDelayMins) * time.Minute
-	a.Enqueue(ctx, "csat_send", map[string]string{"conversation_id": conv.ID}, delay)
+	_ = a.Enqueue(ctx, "csat_send", map[string]string{"conversation_id": conv.ID}, delay)
 }
 
 func previewOf(m *Message) string {
@@ -1069,6 +1028,9 @@ func (a *App) runScheduler(ctx context.Context) {
 	_, _ = a.DB.X(ctx, `DELETE FROM portal_tokens WHERE expires_at < ?`, db.Now())
 	_, _ = a.DB.X(ctx, `DELETE FROM jobs WHERE status = 'failed' AND created_at < ?`, time.Now().Add(-14*24*time.Hour).UnixMilli())
 	_, _ = a.DB.X(ctx, `DELETE FROM inbound_seen WHERE created_at < ?`, time.Now().Add(-30*24*time.Hour).UnixMilli())
+	_, _ = a.DB.X(ctx, `DELETE FROM tool_runs WHERE created_at < ?`, time.Now().Add(-30*24*time.Hour).UnixMilli())
 	a.requeueStaleJobs(ctx)
+	a.repairUnsent(ctx)
+	a.refreshInstagramTokens(ctx)
 	a.cleanOrphanAttachments(ctx)
 }

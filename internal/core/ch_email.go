@@ -87,13 +87,20 @@ func (c *emailChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversatio
 	htmlBody = `<!doctype html><html><body` + dir + ` style="font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;font-size:15px;line-height:1.5;color:#1f2328">` +
 		htmlBody + `</body></html>`
 
-	atts := append([]Attachment(nil), msg.Attachments...)
+	to, cc := c.a.replyAddress(ctx, conv, contact), strSlice(msg.Meta["cc"])
 	auto := msg.SenderType == "system" || msg.SenderType == "bot"
-	raw, err := c.a.buildMIME(cfg.FromName, cfg.Address, contact.DisplayName(), contact.Email, subject, msgID, refs, text, htmlBody, atts, auto)
+	raw, err := c.a.buildMIME(mailOut{fromName: cfg.FromName, from: cfg.Address, toName: contact.DisplayName(), to: to, cc: cc, subject: subject, msgID: msgID,
+		refs: refs, text: text, html: htmlBody, atts: msg.Attachments, auto: auto})
 	if err != nil {
 		return "", PermanentError{err.Error()}
 	}
-	if err := sendSMTP(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPassword, cfg.SMTPSecurity, cfg.Address, []string{contact.Email}, raw); err != nil {
+	srv, err := c.a.smtpLogin(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	// A retry after a lost answer carries the same Message-ID, which mail
+	// servers and apps use to drop the second copy.
+	if err := sendSMTP(srv, cfg.Address, append([]string{to}, cc...), raw); err != nil {
 		var te *textproto.Error
 		if errors.As(err, &te) && te.Code >= 500 && te.Code < 600 {
 			return "", PermanentError{err.Error()}
@@ -101,6 +108,21 @@ func (c *emailChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversatio
 		return "", err
 	}
 	return msgID, nil
+}
+
+// replyAddress is where the customer wants answers: the Reply-To of their
+// latest verified email, or else their own address.
+func (a *App) replyAddress(ctx context.Context, conv *Conversation, contact *Contact) string {
+	var meta string
+	_ = a.DB.Row(ctx, `SELECT meta FROM messages WHERE conversation_id = ? AND kind = 'incoming' AND sender_id = ? ORDER BY created_at DESC LIMIT 1`,
+		conv.ID, contact.ID).Scan(&meta)
+	var m struct {
+		ReplyTo string `json:"reply_to"`
+	}
+	if json.Unmarshal([]byte(meta), &m) == nil && validEmail(m.ReplyTo) {
+		return m.ReplyTo
+	}
+	return contact.Email
 }
 
 func encodeHeader(s string) string { return mime.QEncoding.Encode("utf-8", s) }
@@ -154,28 +176,38 @@ func formatAddr(name, addr string) string {
 	return encodeHeader(name) + " <" + addr + ">"
 }
 
+type mailOut struct {
+	fromName, from, toName, to, subject, msgID, text, html string
+	cc, refs                                               []string
+	atts                                                   []Attachment
+	auto                                                   bool
+}
+
 // buildMIME assembles the message. auto marks mail no person wrote
 // (automations, AI, CSAT, notifications) with Auto-Submitted, which stops
 // vacation responders from looping; a human reply must not carry it, or
 // other helpdesks discard it.
-func (a *App) buildMIME(fromName, from, toName, to, subject, msgID string, refs []string, text, htmlBody string, atts []Attachment, auto bool) ([]byte, error) {
+func (a *App) buildMIME(o mailOut) ([]byte, error) {
 	var buf bytes.Buffer
 	h := func(k, v string) { fmt.Fprintf(&buf, "%s: %s\r\n", k, v) }
-	h("From", formatAddr(fromName, from))
-	h("To", formatAddr(toName, to))
-	h("Subject", foldHeader(subject))
+	h("From", formatAddr(o.fromName, o.from))
+	h("To", formatAddr(o.toName, o.to))
+	if len(o.cc) > 0 {
+		h("Cc", "<"+strings.Join(o.cc, ">,\r\n <")+">")
+	}
+	h("Subject", foldHeader(o.subject))
 	h("Date", time.Now().Format(time.RFC1123Z))
-	h("Message-ID", "<"+msgID+">")
-	if len(refs) > 0 {
+	h("Message-ID", "<"+o.msgID+">")
+	if len(o.refs) > 0 {
 		var br []string
-		for _, r := range refs {
+		for _, r := range o.refs {
 			br = append(br, "<"+strings.Trim(r, "<>")+">")
 		}
 		h("In-Reply-To", br[len(br)-1])
 		h("References", strings.Join(br, " "))
 	}
 	h("MIME-Version", "1.0")
-	if auto {
+	if o.auto {
 		h("Auto-Submitted", "auto-replied")
 	}
 	h("X-Mailer", "Hollr/"+Version)
@@ -188,7 +220,7 @@ func (a *App) buildMIME(fromName, from, toName, to, subject, msgID string, refs 
 	altBuf := &bytes.Buffer{}
 	alt := multipart.NewWriter(altBuf)
 	altHeader.Set("Content-Type", `multipart/alternative; boundary="`+alt.Boundary()+`"`)
-	for _, part := range []struct{ ct, body string }{{"text/plain", text}, {"text/html", htmlBody}} {
+	for _, part := range []struct{ ct, body string }{{"text/plain", o.text}, {"text/html", o.html}} {
 		w, err := alt.CreatePart(textproto.MIMEHeader{
 			"Content-Type":              {part.ct + "; charset=utf-8"},
 			"Content-Transfer-Encoding": {"quoted-printable"},
@@ -207,10 +239,10 @@ func (a *App) buildMIME(fromName, from, toName, to, subject, msgID string, refs 
 	}
 	_, _ = w.Write(altBuf.Bytes())
 
-	for _, at := range atts {
+	for _, at := range o.atts {
 		data, err := a.readAttachment(at)
 		if err != nil {
-			continue
+			return nil, errors.New("the attachment " + at.Filename + " is missing")
 		}
 		w, err := mixed.CreatePart(textproto.MIMEHeader{
 			"Content-Type":              {at.Mime + `; name="` + encodeHeader(at.Filename) + `"`},
@@ -230,7 +262,15 @@ func (a *App) buildMIME(fromName, from, toName, to, subject, msgID string, refs 
 	return buf.Bytes(), nil
 }
 
-func sendSMTP(host string, port int, user, pass, security, from string, to []string, raw []byte) error {
+type smtpServer struct {
+	host     string
+	port     int
+	security string // starttls, tls, none
+	auth     smtp.Auth
+}
+
+func sendSMTP(srv smtpServer, from string, to []string, raw []byte) error {
+	host, port, security := srv.host, srv.port, srv.security
 	if host == "" {
 		return PermanentError{"SMTP host is not set"}
 	}
@@ -272,8 +312,8 @@ func sendSMTP(host string, port int, user, pass, security, from string, to []str
 			return err
 		}
 	}
-	if user != "" {
-		if err := cl.Auth(smtp.PlainAuth("", user, pass, host)); err != nil {
+	if srv.auth != nil {
+		if err := cl.Auth(srv.auth); err != nil {
 			return PermanentError{"SMTP login failed: " + err.Error()}
 		}
 	}
@@ -295,7 +335,8 @@ func sendSMTP(host string, port int, user, pass, security, from string, to []str
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return cl.Quit()
+	_ = cl.Quit() // the message is already accepted
+	return nil
 }
 
 // ---- inbound (IMAP) ----
@@ -304,7 +345,7 @@ func (c *emailChannel) Poll(ctx context.Context, inbox *Inbox) error {
 	var cfg EmailConfig
 	_ = inbox.Decode(&cfg)
 	if cfg.IMAPHost == "" {
-		return nil // outbound-only inbox
+		return errNotPolled // outbound-only inbox
 	}
 	port := cfg.IMAPPort
 	if port == 0 {
@@ -326,7 +367,7 @@ func (c *emailChannel) Poll(ctx context.Context, inbox *Inbox) error {
 	}
 	cl.Timeout = 60 * time.Second
 	defer cl.Logout()
-	if err := cl.Login(cfg.IMAPUser, cfg.IMAPPassword); err != nil {
+	if err := c.a.imapLogin(ctx, cl, cfg); err != nil {
 		return fmt.Errorf("imap login: %w", err)
 	}
 	folder := cfg.IMAPFolder
@@ -342,10 +383,10 @@ func (c *emailChannel) Poll(ctx context.Context, inbox *Inbox) error {
 		// old cursor means nothing now. Message-ID dedupe covers overlap.
 		if cfg.UIDValidity != 0 {
 			cfg.LastUID = 0
-			c.a.updateInboxConfig(ctx, inbox, "last_uid", 0)
+			c.a.updateInboxConfig(ctx, inbox, map[string]any{"last_uid": 0})
 		}
 		cfg.UIDValidity = mbox.UidValidity
-		c.a.updateInboxConfig(ctx, inbox, "uid_validity", mbox.UidValidity)
+		c.a.updateInboxConfig(ctx, inbox, map[string]any{"uid_validity": mbox.UidValidity})
 	}
 	crit := imap.NewSearchCriteria()
 	if cfg.LastUID == 0 {
@@ -414,7 +455,7 @@ func (c *emailChannel) Poll(ctx context.Context, inbox *Inbox) error {
 		seen.AddNum(processed...)
 		_ = cl.UidStore(seen, imap.FormatFlagsOp(imap.AddFlags, true), []interface{}{imap.SeenFlag}, nil)
 	}
-	c.a.updateInboxConfig(ctx, inbox, "last_uid", maxUID)
+	c.a.updateInboxConfig(ctx, inbox, map[string]any{"last_uid": maxUID})
 	return nil
 }
 
@@ -460,17 +501,31 @@ func (c *emailChannel) ingest(ctx context.Context, inbox *Inbox, cfg EmailConfig
 	if email == strings.ToLower(cfg.Address) || strings.HasPrefix(email, "mailer-daemon@") || strings.HasPrefix(email, "postmaster@") {
 		return nil
 	}
-	via := ""
-	if rt, _ := h.AddressList("Reply-To"); len(rt) > 0 && rt[0].Address != "" {
-		// Contact forms often send from a no-reply address with Reply-To set.
-		// Reply-To is not authenticated, so such a message is filed under the
-		// reply address but never joins an existing conversation by subject.
-		if strings.Contains(email, "noreply") || strings.Contains(email, "no-reply") {
-			via = email
-			email = strings.ToLower(rt[0].Address)
+	sender := checkSender(cfg, h, email)
+	if sender == senderUnknown && len(trustedAuthServers(cfg)) == 0 {
+		// Tell the admin whose verdict they could choose to trust.
+		id, _ := parseAuthResults(h.Get("Authentication-Results"))
+		if ok, _ := c.a.noted.allow("mailvia:"+inbox.ID, time.Hour); ok {
+			c.a.updateHealth(ctx, inbox.ID, func(h *InboxHealth) { h.UnknownMailVia = truncate(id, 100) })
+		}
+	}
+	via, replyAddr := "", ""
+	if rt, _ := h.AddressList("Reply-To"); len(rt) > 0 && validEmail(strings.ToLower(rt[0].Address)) {
+		addr := strings.ToLower(rt[0].Address)
+		switch {
+		case strings.Contains(email, "noreply") || strings.Contains(email, "no-reply"):
+			// Contact forms often send from a no-reply address with Reply-To
+			// set to whatever the visitor typed. The message is filed under
+			// that address, as one nobody has verified.
+			via, email = email, addr
+			if sender == senderVerified {
+				sender = senderUnknown
+			}
 			if rt[0].Name != "" {
 				from.Name = rt[0].Name
 			}
+		case sender == senderVerified && addr != email && addr != strings.ToLower(cfg.Address):
+			replyAddr = addr // they really asked for answers there
 		}
 	}
 	subject, _ := h.Subject()
@@ -533,7 +588,10 @@ func (c *emailChannel) ingest(ctx context.Context, inbox *Inbox, cfg EmailConfig
 		content = stripHTML(htmlBody)
 	}
 	content = stripQuoted(strings.ReplaceAll(content, "\r\n", "\n"))
-	meta := map[string]any{"from": email, "subject": subject}
+	meta := map[string]any{"from": email, "subject": subject, "sender": sender.String()}
+	if replyAddr != "" {
+		meta["reply_to"] = replyAddr
+	}
 	if via != "" {
 		meta["via"] = via
 	}
@@ -543,24 +601,29 @@ func (c *emailChannel) ingest(ctx context.Context, inbox *Inbox, cfg EmailConfig
 	if to, _ := h.AddressList("Cc"); len(to) > 0 {
 		var cc []string
 		for _, a := range to {
-			cc = append(cc, a.Address)
+			if addr := strings.ToLower(a.Address); addr != strings.ToLower(cfg.Address) && validEmail(addr) && len(cc) < 50 {
+				cc = append(cc, addr)
+			}
 		}
-		meta["cc"] = cc
+		if len(cc) > 0 {
+			meta["cc"] = cc
+		}
 	}
 
 	name := from.Name
-	contact, err := c.a.ResolveContact(ctx, "email", email, ContactInput{Name: &name, Email: &email})
-	if err != nil {
-		return err
-	}
 	threadRef := ""
 	if len(refs) > 0 {
 		threadRef = refs[0]
 	}
 	replyTo := append(inReplyTo, refs...)
+	contact, err := c.a.emailContact(ctx, inbox.ID, email, name, sender, replyTo)
+	if err != nil {
+		return err
+	}
 	conv, _, err := c.a.ReceiveMessage(ctx, InboundMessage{
 		Inbox: inbox, Contact: contact, Content: content, Subject: subject, ExternalID: msgID,
-		ThreadRef: threadRef, ReplyTo: replyTo, Attachments: attachments, Meta: meta, Unverified: via != "",
+		ThreadRef: threadRef, ReplyTo: replyTo, Attachments: attachments, Meta: meta,
+		Sender: sender, NoAI: sender == senderFailed,
 	})
 	if err == nil && conv != nil && conv.Language == "" {
 		if l := DetectScript(content); l != "" {
@@ -615,14 +678,21 @@ type SMTPSettings struct {
 func (a *App) SendSystemEmail(ctx context.Context, to, subject, htmlBody string) error {
 	var s SMTPSettings
 	a.Setting("smtp", &s)
+	srv := smtpServer{host: s.Host, port: s.Port, security: s.Security}
+	if s.User != "" {
+		srv.auth = smtp.PlainAuth("", s.User, s.Password, s.Host)
+	}
 	if s.Host == "" {
 		inboxes, _ := a.ListInboxes(ctx)
 		for _, in := range inboxes {
 			if in.Channel == "email" && in.Enabled {
 				var cfg EmailConfig
 				_ = in.Decode(&cfg)
-				s = SMTPSettings{Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Password: cfg.SMTPPassword,
-					Security: cfg.SMTPSecurity, From: cfg.Address, FromName: orDefault(cfg.FromName, a.General().Name)}
+				s = SMTPSettings{Host: cfg.SMTPHost, From: cfg.Address, FromName: orDefault(cfg.FromName, a.General().Name)}
+				var err error
+				if srv, err = a.smtpLogin(ctx, cfg); err != nil {
+					return err
+				}
 				break
 			}
 		}
@@ -631,12 +701,12 @@ func (a *App) SendSystemEmail(ctx context.Context, to, subject, htmlBody string)
 		return Invalid("Email delivery isn't set up. Add SMTP details in Settings → Email delivery.")
 	}
 	domain := s.From[strings.LastIndex(s.From, "@")+1:]
-	raw, err := a.buildMIME(orDefault(s.FromName, a.General().Name), s.From, "", to, subject, "hollr.sys."+randToken(8)+"@"+domain,
-		nil, stripHTML(htmlBody), htmlBody, nil, true)
+	raw, err := a.buildMIME(mailOut{fromName: orDefault(s.FromName, a.General().Name), from: s.From, to: to, subject: subject,
+		msgID: "sys." + randToken(8) + "@" + domain, text: stripHTML(htmlBody), html: htmlBody, auto: true})
 	if err != nil {
 		return err
 	}
-	return sendSMTP(s.Host, s.Port, s.User, s.Password, s.Security, s.From, []string{to}, raw)
+	return sendSMTP(srv, s.From, []string{to}, raw)
 }
 
 func (a *App) jobEmailNotify(ctx context.Context, payload json.RawMessage) error {

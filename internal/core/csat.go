@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -35,22 +36,19 @@ func (a *App) jobCSAT(ctx context.Context, payload json.RawMessage) error {
 		return nil
 	}
 	token := randToken(16)
-	if _, err := a.DB.X(ctx, `INSERT INTO csat (id, conversation_id, token, agent_id, created_at) VALUES (?, ?, ?, ?, ?)`,
-		db.NewID(), conv.ID, token, conv.AssigneeID, db.Now()); err != nil {
-		return err
-	}
 	link := a.PublicURL() + "/csat/" + token
 	text := "Thanks for reaching out! How did we do? Rate this conversation: " + link
 	if strings.HasPrefix(conv.Language, "ar") {
 		text = "شكراً لتواصلك معنا! كيف كانت تجربتك؟ قيّم المحادثة: " + link
 	}
-	bot := a.BotUser(ctx)
-	m, err := a.addMessage(ctx, conv, Message{Kind: "outgoing", SenderType: "system", SenderID: bot.ID, Content: text, Status: "pending",
-		Meta: map[string]any{"csat_token": token}}, nil)
+	m, err := a.storeOutgoing(ctx, conv, Message{SenderType: "system", SenderID: a.BotUser(ctx).ID, Content: text, Meta: map[string]any{"csat_token": token}}, nil,
+		func(tx *db.Tx, _ *Message) error {
+			_, err := tx.X(ctx, `INSERT INTO csat (id, conversation_id, token, agent_id, created_at) VALUES (?, ?, ?, ?, ?)`, db.NewID(), conv.ID, token, conv.AssigneeID, db.Now())
+			return err
+		})
 	if err != nil {
 		return err
 	}
-	a.Enqueue(ctx, "send_message", map[string]string{"message_id": m.ID}, 0)
 	a.Hub.Publish(Event{Type: "message.created", Data: map[string]any{"conversation": conv, "message": m}, ConversationID: conv.ID,
 		TeamID: conv.TeamID, AssigneeID: conv.AssigneeID, Public: publicEvent(conv, m)})
 	return nil
@@ -117,18 +115,48 @@ func (a *App) SubmitCSAT(ctx context.Context, token string, rating int, comment 
 
 var WebhookEvents = []string{"conversation.created", "conversation.updated", "message.created", "csat.submitted"}
 
+// webhookMessage is what integrations get of a message: its content and who
+// wrote it, without internals such as the original email HTML, survey tokens
+// (which would let the receiver rate on the customer's behalf) or provider
+// bookkeeping.
+func webhookMessage(m *Message) map[string]any {
+	out := map[string]any{"id": m.ID, "conversation_id": m.ConversationID, "kind": m.Kind, "sender_type": m.SenderType, "sender_id": m.SenderID,
+		"sender_name": m.SenderName, "content": m.Content, "content_type": m.ContentType, "translation": m.Translation,
+		"translation_lang": m.TranslationLang, "status": m.Status, "attachments": m.Attachments, "created_at": m.CreatedAt}
+	if tok, _ := m.Meta["csat_token"].(string); tok != "" {
+		out["content"] = strings.ReplaceAll(m.Content, tok, "…")
+	}
+	meta := map[string]any{}
+	for _, k := range []string{"subject", "from", "sender", "via", "origin"} {
+		if v, ok := m.Meta[k]; ok {
+			meta[k] = v
+		}
+	}
+	out["meta"] = meta
+	return out
+}
+
 func (a *App) queueWebhooks(ctx context.Context, event string, data map[string]any) {
 	hooks := typedConfig[Webhook](a, ctx, "webhook")
+	if len(hooks) == 0 {
+		return
+	}
+	out := maps.Clone(data)
+	m, _ := data["message"].(*Message)
+	if m != nil {
+		if m.Kind == "activity" {
+			return // activity lines stay internal
+		}
+		out["message"] = webhookMessage(m)
+	}
 	for _, h := range hooks {
 		if len(h.Data.Events) > 0 && !slices.Contains(h.Data.Events, event) {
 			continue
 		}
-		// Activity lines stay internal. Private notes are sent with kind
-		// "note" so integrations can keep or drop them.
-		if m, ok := data["message"].(*Message); ok && m.Kind == "activity" {
+		if m != nil && m.Kind == "note" && !h.Data.IncludeNotes {
 			continue
 		}
-		a.Enqueue(ctx, "webhook", map[string]any{"webhook_id": h.Item.ID, "event": event, "data": data, "at": time.Now().UTC()}, 0)
+		_ = a.Enqueue(ctx, "webhook", map[string]any{"webhook_id": h.Item.ID, "event": event, "data": out, "at": time.Now().UTC(), "delivery": db.NewID()}, 0)
 	}
 }
 
@@ -138,6 +166,7 @@ func (a *App) jobWebhook(ctx context.Context, payload json.RawMessage) error {
 		Event     string          `json:"event"`
 		Data      json.RawMessage `json:"data"`
 		At        time.Time       `json:"at"`
+		Delivery  string          `json:"delivery"`
 	}
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return nil
@@ -156,6 +185,9 @@ func (a *App) jobWebhook(ctx context.Context, payload json.RawMessage) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "Hollr-Webhooks/"+Version)
 	req.Header.Set("X-Hollr-Event", p.Event)
+	if p.Delivery != "" {
+		req.Header.Set("X-Hollr-Delivery", p.Delivery) // the same on every retry
+	}
 	if h.Secret != "" {
 		mac := hmac.New(sha256.New, []byte(h.Secret))
 		mac.Write([]byte(body))
@@ -163,7 +195,7 @@ func (a *App) jobWebhook(ctx context.Context, payload json.RawMessage) error {
 	}
 	resp, err := a.Outbound.Do(req)
 	if err != nil {
-		return blockedErr(err)
+		return blockedErr(scrubURL(err))
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 500 || resp.StatusCode == 429 {

@@ -188,6 +188,36 @@ func (a *App) applySLA(ctx context.Context, conv *Conversation, restart bool) {
 	_, _ = a.DB.X(ctx, q, policyID, first, resolve, conv.ID)
 }
 
+// recordLateAnswer and recordLateResolve catch targets missed between two
+// sweeps: the answer or resolution came late, but before the next check.
+func (a *App) recordLateAnswer(ctx context.Context, conv *Conversation, at int64) {
+	if conv.FirstResponseAt == 0 && conv.SLAFirstDue > 0 && at > conv.SLAFirstDue {
+		a.recordBreach(ctx, conv, "first response")
+	}
+}
+
+func (a *App) recordLateResolve(ctx context.Context, conv *Conversation, at int64) {
+	switch {
+	case conv.FirstResponseAt == 0 && conv.SLAFirstDue > 0 && at > conv.SLAFirstDue:
+		a.recordBreach(ctx, conv, "first response")
+	case conv.SLAResolveDue > 0 && at > conv.SLAResolveDue:
+		a.recordBreach(ctx, conv, "resolution")
+	}
+}
+
+// recordBreach marks a missed target once and reports whether it was new.
+func (a *App) recordBreach(ctx context.Context, conv *Conversation, what string) bool {
+	res, err := a.DB.X(ctx, `UPDATE conversations SET sla_breached = 1 WHERE id = ? AND sla_breached = 0 AND sla_policy_id <> ''`, conv.ID)
+	if err != nil {
+		return false
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false
+	}
+	a.addActivity(ctx, conv, Actor{Type: "system", Name: "SLA"}, "Missed the "+what+" target")
+	return true
+}
+
 var (
 	slaWarnMu sync.Mutex
 	slaWarned = map[string]int64{} // "conv:due" -> due, pruned once due is long past
@@ -252,12 +282,11 @@ func (a *App) checkSLAs(ctx context.Context) {
 			}
 			continue
 		}
-		_, _ = a.DB.X(ctx, `UPDATE conversations SET sla_breached = 1 WHERE id = ?`, r.id)
 		conv, err := a.getConv(ctx, r.id)
-		if err != nil {
+		if err != nil || !a.recordBreach(ctx, conv, what) {
 			continue
 		}
-		a.addActivity(ctx, conv, Actor{Type: "system", Name: "SLA"}, "Missed the "+what+" target")
+		conv.SLABreached = true
 		if conv.AssigneeID != "" {
 			a.Notify(ctx, conv.AssigneeID, "sla", fmt.Sprintf("SLA missed on #%d", conv.Number), strings.ToUpper(what[:1])+what[1:]+" target passed", conv.ID)
 		}

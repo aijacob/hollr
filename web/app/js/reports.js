@@ -21,7 +21,7 @@ export default async function reports(root) {
     const pct = (a, b) => (b ? Math.round((a / b) * 100) + "%" : "—");
     mount(body,
       h("section.kpis",
-        kpi(t("New conversations"), r.created, t("{n} resolved", { n: r.resolved })),
+        kpi(t("New conversations"), r.created, t("{n} resolved", { n: r.resolved }) + (r.reopened ? ", " + t("{n} reopened", { n: r.reopened }) : "")),
         kpi(t("Median first reply"), duration(r.median_first_response_mins), t("90% within {d}", { d: duration(r.p90_first_response_mins) })),
         kpi(t("Median time to resolve"), duration(r.median_resolution_hours * 60), null),
         kpi(t("Customer satisfaction"), r.csat_count ? r.csat_avg.toFixed(1) + " / 5" : "—", r.csat_sent ? t("{n} of {m} surveys answered", { n: r.csat_count, m: r.csat_sent }) : t("No surveys sent yet")),

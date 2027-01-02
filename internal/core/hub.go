@@ -123,3 +123,16 @@ func (h *Hub) allowed(s *Subscriber, e Event) bool {
 	}
 	return s.User.CanSeeConversation(e.TeamID, e.AssigneeID)
 }
+
+// CustomerWatching reports whether a customer has the conversation open in
+// the widget or portal.
+func (h *Hub) CustomerWatching(conversationID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for s := range h.subs {
+		if s.User == nil && s.Conversations[conversationID] {
+			return true
+		}
+	}
+	return false
+}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -14,7 +15,7 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 	teams, _ := s.app.ListTeams(ctx)
 	roles, _ := s.app.ListRoles(ctx)
 	inboxes, _ := s.app.ListInboxes(ctx)
-	var pubInboxes []*core.Inbox
+	pubInboxes := []*core.Inbox{}
 	for _, in := range inboxes {
 		p := s.app.PublicInbox(in)
 		if !u.Can("settings:inboxes") {
@@ -29,20 +30,26 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 	tags, _ := s.listTagsData(r)
 	counts, _ := s.app.ConversationCounts(ctx, u)
 	ai := s.app.AI()
+	var meta map[string]string
+	if u.Can("settings:inboxes") {
+		url, token := s.app.MetaWebhook(ctx)
+		meta = map[string]string{"url": url, "verify_token": token}
+	}
 	writeJSON(w, 200, map[string]any{
-		"me":          u,
-		"general":     s.app.General(),
-		"users":       users,
-		"teams":       teams,
-		"roles":       roles,
-		"inboxes":     pubInboxes,
-		"statuses":    statuses,
-		"attributes":  attrs,
-		"hours":       hours,
-		"tags":        tags,
-		"counts":      counts,
-		"permissions": core.Permissions,
-		"channels":    core.Channels,
+		"meta_webhook": meta,
+		"me":           u,
+		"general":      s.app.General(),
+		"users":        users,
+		"teams":        teams,
+		"roles":        roles,
+		"inboxes":      pubInboxes,
+		"statuses":     statuses,
+		"attributes":   attrs,
+		"hours":        hours,
+		"tags":         tags,
+		"counts":       counts,
+		"permissions":  core.Permissions,
+		"channels":     core.Channels,
 		"ai": map[string]any{
 			"enabled": ai.Enabled, "copilot": ai.Enabled && ai.CopilotEnabled, "assistant": ai.Enabled && ai.AssistantEnabled,
 			"translate": ai.Enabled, "assistant_name": ai.AssistantName, "agent_language": ai.AgentLanguage,
@@ -79,7 +86,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			out["contacts"] = cs
 		}
 	}
-	if arts, err := s.app.ListArticles(r.Context(), core.ArticleFilter{Query: q}); err == nil {
+	if arts, err := s.app.ListArticles(r.Context(), core.ArticleFilter{Query: q, Status: visibleArticles(u)}); err == nil {
 		if len(arts) > 6 {
 			arts = arts[:6]
 		}
@@ -114,7 +121,7 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	contact, _ := s.app.GetContact(ctx, conv.Contact.ID)
 	history, _, _ := s.app.ListConversations(ctx, userFrom(r), core.ConvFilter{ContactID: conv.Contact.ID, Limit: 10})
-	var others []*core.Conversation
+	others := []*core.Conversation{}
 	for _, h := range history {
 		if h.ID != conv.ID {
 			others = append(others, h)
@@ -246,17 +253,12 @@ func (s *Server) myMacros(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sendTemplate(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Name     string   `json:"name"`
-		Language string   `json:"language"`
-		Params   []string `json:"params"`
-		Preview  string   `json:"preview"`
-	}
+	var in core.TemplateInput
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	m, err := s.app.SendWhatsAppTemplate(r.Context(), userFrom(r), clientIP(r), r.PathValue("id"), in.Name, in.Language, in.Params, in.Preview)
+	m, err := s.app.SendWhatsAppTemplate(r.Context(), userFrom(r), clientIP(r), r.PathValue("id"), in)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -278,12 +280,36 @@ func (s *Server) waTemplates(w http.ResponseWriter, r *http.Request) {
 func (s *Server) aiDraft(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Instruction string }
 	_ = decode(r, &in)
-	text, err := s.app.DraftReply(r.Context(), userFrom(r), r.PathValue("id"), in.Instruction)
+	draft, err := s.app.DraftReply(r.Context(), userFrom(r), r.PathValue("id"), in.Instruction)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 200, map[string]string{"content": text})
+	writeJSON(w, 200, draft)
+}
+
+// aiRunAction runs something the copilot proposed, once the agent agreed.
+func (s *Server) aiRunAction(w http.ResponseWriter, r *http.Request) {
+	var in core.ProposedAction
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out, err := s.app.RunTool(r.Context(), userFrom(r), r.PathValue("id"), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, map[string]string{"result": out})
+}
+
+func (s *Server) retryMessage(w http.ResponseWriter, r *http.Request) {
+	m, err := s.app.RetryMessage(r.Context(), userFrom(r), clientIP(r), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, m)
 }
 
 func (s *Server) aiSummary(w http.ResponseWriter, r *http.Request) {
@@ -320,11 +346,19 @@ func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if sources == nil {
+		sources = []core.KBChunk{}
+	}
 	writeJSON(w, 200, map[string]any{"answer": answer, "sources": sources})
 }
 
 func (s *Server) aiTest(w http.ResponseWriter, r *http.Request) {
 	out, err := s.app.TestAI(r.Context())
+	var ve core.ValidationError
+	if errors.As(err, &ve) {
+		s.fail(w, r, err)
+		return
+	}
 	if err != nil {
 		writeJSON(w, 422, map[string]string{"error": err.Error()})
 		return
@@ -394,25 +428,18 @@ func (s *Server) updateContact(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if in.Email != nil || in.Phone != nil {
-		cur, err := s.app.GetContact(r.Context(), r.PathValue("id"))
-		if err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		changed := (in.Email != nil && !strings.EqualFold(strings.TrimSpace(*in.Email), cur.Email)) ||
-			(in.Phone != nil && strings.TrimSpace(*in.Phone) != cur.Phone)
-		if changed {
-			ok, err := s.app.SeesAllConversationsOf(r.Context(), userFrom(r), cur.ID)
-			if err != nil {
-				s.fail(w, r, err)
-				return
-			}
-			if !ok {
-				s.fail(w, r, core.Invalid("Only someone who can see all of this contact's conversations can change their email or phone"))
-				return
-			}
-		}
+	cur, err := s.app.GetContact(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	// How a contact is reached, and whether they are heard at all, affects
+	// every conversation with them.
+	reach := (in.Email != nil && !strings.EqualFold(strings.TrimSpace(*in.Email), cur.Email)) ||
+		(in.Phone != nil && strings.TrimSpace(*in.Phone) != cur.Phone) || (in.Blocked != nil && *in.Blocked != cur.Blocked)
+	if err := s.guardContact(r, cur.ID, reach); err != nil {
+		s.fail(w, r, err)
+		return
 	}
 	c, err := s.app.UpdateContact(r.Context(), actor(r), r.PathValue("id"), in)
 	if err != nil {
@@ -422,7 +449,32 @@ func (s *Server) updateContact(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, c)
 }
 
+// guardContact checks the caller's view of a contact: some of their
+// conversations for everyday edits, all of them for anything that reaches
+// beyond what the caller can see.
+func (s *Server) guardContact(r *http.Request, id string, everything bool) error {
+	check := s.app.SeesContact
+	if everything {
+		check = s.app.SeesAllConversationsOf
+	}
+	ok, err := check(r.Context(), userFrom(r), id)
+	switch {
+	case err != nil:
+		return err
+	case ok:
+		return nil
+	case everything:
+		return core.Invalid("Only someone who can see all of this contact's conversations can do that")
+	}
+	return core.ErrForbidden
+}
+
 func (s *Server) deleteContact(w http.ResponseWriter, r *http.Request) {
+	// Deleting a contact deletes their conversations with it.
+	if err := s.guardContact(r, r.PathValue("id"), true); err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	if err := s.app.DeleteContact(r.Context(), actor(r), r.PathValue("id")); err != nil {
 		s.fail(w, r, err)
 		return

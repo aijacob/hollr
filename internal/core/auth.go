@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -132,6 +133,41 @@ func (a *App) CheckPassword(ctx context.Context, u *User, password string) error
 	return nil
 }
 
+// Reauth confirms it is really u before a change that outlives the session,
+// such as a new API key or a different second factor. People with a password
+// enter it, plus a code when two-step verification is on. People who only use
+// SSO need a sign-in from the last few minutes (sessionStarted).
+func (a *App) Reauth(ctx context.Context, u *User, password, code string, sessionStarted int64) error {
+	fresh, err := a.GetUser(ctx, u.ID)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	if fresh.passwordHash != "" {
+		if err := a.CheckPassword(ctx, fresh, password); err != nil {
+			return err
+		}
+	} else if time.Since(time.UnixMilli(sessionStarted)) > 15*time.Minute {
+		return Invalid("For this change, sign out and sign in again first")
+	}
+	if !fresh.TOTPEnabled {
+		return nil
+	}
+	if !loginLimiter.allow("totp:"+u.ID, 6, 5*time.Minute) {
+		return Invalid("Too many attempts. Wait a few minutes and try again.")
+	}
+	if !a.useTOTP(ctx, fresh, code) {
+		return Invalid("Enter a new code from your authenticator app")
+	}
+	return nil
+}
+
+// SessionStarted returns when the session behind a cookie was created.
+func (a *App) SessionStarted(ctx context.Context, token string) int64 {
+	var at int64
+	_ = a.DB.Row(ctx, `SELECT created_at FROM sessions WHERE id = ?`, hashToken(token)).Scan(&at)
+	return at
+}
+
 func (a *App) startSession(ctx context.Context, u *User, pending bool, ip, ua string) (*LoginResult, error) {
 	token := randToken(32)
 	ttl := SessionTTL
@@ -182,46 +218,86 @@ func (a *App) APIKeyUser(ctx context.Context, key string) (*User, error) {
 	if !strings.HasPrefix(key, "hk_") {
 		return nil, ErrUnauthorized
 	}
-	var id, uid string
-	if err := a.DB.Row(ctx, `SELECT id, user_id FROM api_keys WHERE key_hash = ?`, hashToken(key)).Scan(&id, &uid); err != nil {
+	var id, uid, perms string
+	var expires int64
+	if err := a.DB.Row(ctx, `SELECT id, user_id, permissions, expires_at FROM api_keys WHERE key_hash = ?`, hashToken(key)).Scan(&id, &uid, &perms, &expires); err != nil {
+		return nil, ErrUnauthorized
+	}
+	if expires > 0 && expires < db.Now() {
 		return nil, ErrUnauthorized
 	}
 	u, err := a.GetUser(ctx, uid)
 	if err != nil || u.Status != "active" {
 		return nil, ErrUnauthorized
 	}
+	if perms != "" {
+		// A limited key can do what was picked for it, and never more than
+		// its owner can today.
+		var picked, both []string
+		_ = json.Unmarshal([]byte(perms), &picked)
+		for _, p := range picked {
+			if u.Can(p) {
+				both = append(both, p)
+			}
+		}
+		u.Permissions, u.perms = both, nil
+		u.Can("")
+	}
 	_, _ = a.DB.X(ctx, `UPDATE api_keys SET last_used_at = ? WHERE id = ?`, db.Now(), id)
 	return u, nil
 }
 
 type APIKey struct {
-	ID         string `json:"id"`
-	UserID     string `json:"user_id"`
-	UserName   string `json:"user_name"`
-	Name       string `json:"name"`
-	Prefix     string `json:"prefix"`
-	Key        string `json:"key,omitempty"` // only returned on creation
-	LastUsedAt int64  `json:"last_used_at"`
-	CreatedAt  int64  `json:"created_at"`
+	ID          string   `json:"id"`
+	UserID      string   `json:"user_id"`
+	UserName    string   `json:"user_name"`
+	Name        string   `json:"name"`
+	Prefix      string   `json:"prefix"`
+	Key         string   `json:"key,omitempty"` // only returned on creation
+	Permissions []string `json:"permissions"`   // empty: everything the owner can do
+	ExpiresAt   int64    `json:"expires_at"`    // 0: never
+	LastUsedAt  int64    `json:"last_used_at"`
+	CreatedAt   int64    `json:"created_at"`
 }
 
-func (a *App) CreateAPIKey(ctx context.Context, actor Actor, u *User, name string) (*APIKey, error) {
+// KeyLimits narrows an API key.
+type KeyLimits struct {
+	Permissions []string      // empty: everything the owner can do
+	ValidFor    time.Duration // 0: no expiry
+}
+
+func (a *App) CreateAPIKey(ctx context.Context, actor Actor, u *User, name string, limits KeyLimits) (*APIKey, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, Invalid("Give the key a name")
 	}
-	key := "hk_" + randToken(24)
-	k := &APIKey{ID: db.NewID(), UserID: u.ID, UserName: u.Name, Name: name, Prefix: key[:10], Key: key, CreatedAt: db.Now()}
-	_, err := a.DB.X(ctx, `INSERT INTO api_keys (id, user_id, name, prefix, key_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		k.ID, u.ID, name, k.Prefix, hashToken(key), k.CreatedAt)
-	if err == nil {
-		a.Audit(ctx, actor, "api_key.created", "api_key", k.ID, map[string]any{"name": name})
+	perms := ""
+	if len(limits.Permissions) > 0 {
+		picked := validPerms(limits.Permissions)
+		if len(picked) == 0 || !PermsWithin(u, picked) {
+			return nil, Invalid("A key can't have more access than you do")
+		}
+		limits.Permissions, perms = picked, mustJSON(picked)
 	}
-	return k, err
+	key := "hk_" + randToken(24)
+	k := &APIKey{ID: db.NewID(), UserID: u.ID, UserName: u.Name, Name: name, Prefix: key[:10], Key: key, Permissions: limits.Permissions, CreatedAt: db.Now()}
+	if k.Permissions == nil {
+		k.Permissions = []string{}
+	}
+	if limits.ValidFor > 0 {
+		k.ExpiresAt = time.Now().Add(limits.ValidFor).UnixMilli()
+	}
+	_, err := a.DB.X(ctx, `INSERT INTO api_keys (id, user_id, name, prefix, key_hash, permissions, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		k.ID, u.ID, name, k.Prefix, hashToken(key), perms, k.ExpiresAt, k.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	a.Audit(ctx, actor, "api_key.created", "api_key", k.ID, map[string]any{"name": name, "expires_at": k.ExpiresAt, "permissions": k.Permissions})
+	return k, nil
 }
 
 func (a *App) ListAPIKeys(ctx context.Context, userID string) ([]APIKey, error) {
-	q := `SELECT k.id, k.user_id, u.name, k.name, k.prefix, k.last_used_at, k.created_at FROM api_keys k JOIN users u ON u.id = k.user_id`
+	q := `SELECT k.id, k.user_id, u.name, k.name, k.prefix, k.permissions, k.expires_at, k.last_used_at, k.created_at FROM api_keys k JOIN users u ON u.id = k.user_id`
 	var args []any
 	if userID != "" {
 		q += ` WHERE k.user_id = ?`
@@ -234,9 +310,13 @@ func (a *App) ListAPIKeys(ctx context.Context, userID string) ([]APIKey, error) 
 	defer rows.Close()
 	out := []APIKey{}
 	for rows.Next() {
-		var k APIKey
-		if err := rows.Scan(&k.ID, &k.UserID, &k.UserName, &k.Name, &k.Prefix, &k.LastUsedAt, &k.CreatedAt); err != nil {
+		k := APIKey{Permissions: []string{}}
+		var perms string
+		if err := rows.Scan(&k.ID, &k.UserID, &k.UserName, &k.Name, &k.Prefix, &perms, &k.ExpiresAt, &k.LastUsedAt, &k.CreatedAt); err != nil {
 			return nil, err
+		}
+		if perms != "" {
+			_ = json.Unmarshal([]byte(perms), &k.Permissions)
 		}
 		out = append(out, k)
 	}
@@ -313,7 +393,9 @@ func (a *App) useTOTP(ctx context.Context, u *User, code string) bool {
 	return n == 1
 }
 
-// TOTPSetup generates a new secret (not yet enabled) and a QR code.
+// TOTPSetup generates a new secret and a QR code. The secret waits on the
+// side until TOTPEnable confirms it; two-step verification that is already on
+// keeps working with the old one meanwhile.
 func (a *App) TOTPSetup(ctx context.Context, u *User) (secret, uri, qrPNG string, err error) {
 	raw := make([]byte, 20)
 	_, _ = rand.Read(raw)
@@ -325,7 +407,7 @@ func (a *App) TOTPSetup(ctx context.Context, u *User) (secret, uri, qrPNG string
 	if err != nil {
 		return "", "", "", err
 	}
-	if _, err := a.DB.X(ctx, `UPDATE users SET totp_secret = ?, totp_enabled = 0, totp_last_step = 0 WHERE id = ?`, a.Seal([]byte(secret)), u.ID); err != nil {
+	if _, err := a.DB.X(ctx, `UPDATE users SET totp_pending = ? WHERE id = ?`, a.Seal([]byte(secret)), u.ID); err != nil {
 		return "", "", "", err
 	}
 	return secret, uri, "data:image/png;base64," + base64.StdEncoding.EncodeToString(png), nil
@@ -343,18 +425,31 @@ func (a *App) TOTPEnable(ctx context.Context, u *User, code, ip string) error {
 	if !loginLimiter.allow("totp:"+u.ID, 6, 5*time.Minute) {
 		return Invalid("Too many attempts. Wait a few minutes and try again.")
 	}
-	if !a.useTOTP(ctx, u, code) {
+	var sealed string
+	if err := a.DB.Row(ctx, `SELECT totp_pending FROM users WHERE id = ?`, u.ID).Scan(&sealed); err != nil {
+		return err
+	}
+	secret, err := a.Unseal(sealed)
+	if err != nil || len(secret) == 0 {
+		return Invalid("Start the setup again")
+	}
+	step, ok := totpMatch(string(secret), code, time.Now())
+	if !ok {
 		return Invalid("That code didn't match. Check your phone's clock and try again.")
 	}
-	_, err := a.DB.X(ctx, `UPDATE users SET totp_enabled = 1 WHERE id = ?`, u.ID)
-	if err == nil {
-		a.Audit(ctx, UserActor(u, ip), "auth.2fa_enabled", "user", u.ID, nil)
+	res, err := a.DB.X(ctx, `UPDATE users SET totp_secret = totp_pending, totp_pending = '', totp_enabled = 1, totp_last_step = ? WHERE id = ? AND totp_pending = ?`, step, u.ID, sealed)
+	if err != nil {
+		return err
 	}
-	return err
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Invalid("Start the setup again")
+	}
+	a.Audit(ctx, UserActor(u, ip), "auth.2fa_enabled", "user", u.ID, nil)
+	return nil
 }
 
 func (a *App) TOTPDisable(ctx context.Context, actor Actor, userID string) error {
-	_, err := a.DB.X(ctx, `UPDATE users SET totp_enabled = 0, totp_secret = '', totp_last_step = 0 WHERE id = ?`, userID)
+	_, err := a.DB.X(ctx, `UPDATE users SET totp_enabled = 0, totp_secret = '', totp_pending = '', totp_last_step = 0 WHERE id = ?`, userID)
 	if err == nil {
 		a.Audit(ctx, actor, "auth.2fa_disabled", "user", userID, nil)
 	}
@@ -392,16 +487,49 @@ func (a *App) NeedsSetup(ctx context.Context) bool {
 	return n == 0
 }
 
-// Setup creates the first admin. It only works while no human user exists.
-var setupMu sync.Mutex
+// SetupToken is the code the setup form asks for. It is printed to the
+// server's log, which only the person running Hollr can read, so a stranger
+// who finds a fresh instance first can't claim it.
+func (a *App) SetupToken() string { return a.setupToken }
 
-func (a *App) Setup(ctx context.Context, workspace, name, email, password, ip, ua string) (*LoginResult, error) {
-	setupMu.Lock()
-	defer setupMu.Unlock()
+// Setup creates the first admin. It only works while no human user exists.
+func (a *App) Setup(ctx context.Context, setupToken, workspace, name, email, password, ip, ua string) (*LoginResult, error) {
 	if !a.NeedsSetup(ctx) {
 		return nil, ErrForbidden
 	}
-	u, err := a.CreateUser(ctx, System, UserInput{Email: email, Name: name, Password: password, RoleID: "admin"})
+	if !loginLimiter.allow("setup:"+ip, 10, 5*time.Minute) {
+		return nil, Invalid("Too many attempts. Wait a few minutes and try again.")
+	}
+	if subtle.ConstantTimeCompare([]byte(hashToken(strings.TrimSpace(setupToken))), []byte(hashToken(a.setupToken))) != 1 {
+		return nil, Invalid("That setup code isn't right. You'll find it in Hollr's log")
+	}
+	if password == "" {
+		return nil, checkPassword(password)
+	}
+	nu, err := newUser(UserInput{Email: email, Name: name, Password: password, RoleID: "admin"})
+	if err != nil {
+		return nil, err
+	}
+	err = a.DB.Tx(ctx, func(tx *db.Tx) error {
+		// Everyone setting up writes this row first, so of two at once the
+		// second waits here and then finds that an admin exists.
+		if _, err := tx.X(ctx, `INSERT INTO settings (key, value) VALUES ('setup_lock', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value`); err != nil {
+			return err
+		}
+		var n int
+		if err := tx.Row(ctx, `SELECT COUNT(*) FROM users WHERE is_bot = 0`).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return ErrForbidden
+		}
+		return nu.insert(ctx, tx)
+	})
+	if err != nil {
+		return nil, err
+	}
+	a.Audit(ctx, System, "user.created", "user", nu.id, map[string]any{"email": nu.in.Email})
+	u, err := a.GetUser(ctx, nu.id)
 	if err != nil {
 		return nil, err
 	}
