@@ -9,10 +9,10 @@ require (
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/emersion/go-imap v1.2.1
 	github.com/emersion/go-message v0.18.2
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.1
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/yuin/goldmark v1.8.8
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	golang.org/x/oauth2 v0.38.0
 	modernc.org/sqlite v1.64.0

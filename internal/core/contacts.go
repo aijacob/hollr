@@ -96,8 +96,8 @@ func (a *App) ListContacts(ctx context.Context, f ContactFilter) ([]*Contact, in
 	var args []any
 	if q := strings.TrimSpace(f.Query); q != "" {
 		like := db.Contains(q)
-		where += ` AND (` + a.DB.Like("name") + ` OR ` + a.DB.Like("email") + ` OR ` + a.DB.Like("phone") + `)`
-		args = append(args, like, like, like)
+		where += ` AND (` + a.DB.FoldLike("name") + ` OR ` + a.DB.Like("email") + ` OR ` + a.DB.Like("phone") + `)`
+		args = append(args, db.Contains(db.FoldText(q)), like, like)
 	}
 	var total int
 	if err := a.DB.Row(ctx, `SELECT COUNT(*) FROM contacts`+where, args...).Scan(&total); err != nil {
@@ -314,12 +314,12 @@ func (a *App) resolveContact(ctx context.Context, channel, externalID string, hi
 	}
 
 	// Link to an existing contact by email or phone, but never to one known
-	// only from website chat: a visitor (or a signed-in site user, whose
-	// email isn't part of the signature) can type any address there, and must
-	// not capture the real owner's later messages.
+	// only from website chat or unverified email: a visitor (or a signed-in
+	// site user, whose email isn't part of the signature) can type any address
+	// there, and must not capture the real owner's later messages.
 	const linkable = ` AND merged_into = '' AND (
-		NOT EXISTS (SELECT 1 FROM contact_identities i WHERE i.contact_id = contacts.id AND i.channel IN ('livechat', 'livechat_user'))
-		OR EXISTS (SELECT 1 FROM contact_identities i WHERE i.contact_id = contacts.id AND i.channel NOT IN ('livechat', 'livechat_user')))`
+		NOT EXISTS (SELECT 1 FROM contact_identities i WHERE i.contact_id = contacts.id AND i.channel IN ('livechat', 'livechat_user', 'email_unverified'))
+		OR EXISTS (SELECT 1 FROM contact_identities i WHERE i.contact_id = contacts.id AND i.channel NOT IN ('livechat', 'livechat_user', 'email_unverified')))`
 	var existing string
 	if link && hint.Email != nil && *hint.Email != "" {
 		_ = a.DB.Row(ctx, `SELECT id FROM contacts WHERE email = ?`+linkable+` ORDER BY created_at LIMIT 1`, strings.ToLower(*hint.Email)).Scan(&existing)
@@ -362,6 +362,77 @@ func (a *App) ContactExternalID(ctx context.Context, contactID, channel string) 
 	_ = a.DB.Row(ctx, `SELECT external_id FROM contact_identities WHERE contact_id = ? AND channel = ? ORDER BY created_at DESC LIMIT 1`,
 		contactID, channel).Scan(&id)
 	return id
+}
+
+// identityChannel is the namespace of an inbox's sender ids. Messenger and
+// Instagram hand out ids per Page or account, so the same number can mean two
+// different people; the namespace includes the account.
+func (i *Inbox) identityChannel() string {
+	switch i.Channel {
+	case "messenger":
+		return "messenger:" + cfgString(i.Config["page_id"])
+	case "instagram":
+		return "instagram:" + cfgString(i.Config["instagram_id"])
+	case "api":
+		return "api:" + i.ID
+	}
+	return i.Channel
+}
+
+// adoptIdentity moves an id stored before namespaces existed into this
+// inbox's namespace, if its contact has talked through this inbox. Ids that
+// belong to another Page are left alone.
+func (a *App) adoptIdentity(ctx context.Context, inbox *Inbox, externalID string) {
+	scoped := inbox.identityChannel()
+	if scoped == inbox.Channel {
+		return
+	}
+	_, _ = a.DB.X(ctx, `UPDATE contact_identities SET channel = ? WHERE channel = ? AND external_id = ?
+		AND EXISTS (SELECT 1 FROM conversations c WHERE c.contact_id = contact_identities.contact_id AND c.inbox_id = ?)
+		AND NOT EXISTS (SELECT 1 FROM contact_identities o WHERE o.channel = ? AND o.external_id = ?)`,
+		scoped, inbox.Channel, externalID, inbox.ID, scoped, externalID)
+}
+
+// recipientID is the contact's id for sending through an inbox.
+func (a *App) recipientID(ctx context.Context, inbox *Inbox, contactID string) string {
+	if id := a.ContactExternalID(ctx, contactID, inbox.identityChannel()); id != "" {
+		return id
+	}
+	// Stored before namespaces: usable when it is the only one.
+	var id string
+	var n int
+	if a.DB.Row(ctx, `SELECT COUNT(*), COALESCE(MAX(external_id), '') FROM contact_identities WHERE contact_id = ? AND channel = ?`, contactID, inbox.Channel).Scan(&n, &id) == nil && n == 1 {
+		return id
+	}
+	return ""
+}
+
+// contactFor finds the contact behind a sender id without creating one.
+func (a *App) contactFor(ctx context.Context, inbox *Inbox, externalID string) *Contact {
+	a.adoptIdentity(ctx, inbox, externalID)
+	var cid string
+	if a.DB.Row(ctx, `SELECT contact_id FROM contact_identities WHERE channel = ? AND external_id = ?`, inbox.identityChannel(), externalID).Scan(&cid) != nil {
+		return nil
+	}
+	c, err := a.GetContact(ctx, cid)
+	if err != nil {
+		return nil
+	}
+	return c
+}
+
+// SeesContact reports whether u may work with a contact at all: someone
+// whose conversations are all out of u's view is off limits.
+func (a *App) SeesContact(ctx context.Context, u *User, contactID string) (bool, error) {
+	if u == nil || u.Can("conversations:read_all") {
+		return true, nil
+	}
+	_, all, err := a.ListConversations(ctx, nil, ConvFilter{ContactID: contactID, Limit: 1})
+	if err != nil || all == 0 {
+		return err == nil, err
+	}
+	_, mine, err := a.ListConversations(ctx, u, ConvFilter{ContactID: contactID, Limit: 1})
+	return mine > 0, err
 }
 
 // MergeContacts folds source into target: conversations, identities and any

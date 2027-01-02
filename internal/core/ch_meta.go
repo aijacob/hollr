@@ -10,31 +10,43 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
+	"regexp"
+	"sort"
 	"strings"
+
+	"github.com/aijacob/hollr/internal/db"
 )
 
-const graphBase = "https://graph.facebook.com/"
+const (
+	graphBase     = "https://graph.facebook.com/"
+	instagramBase = "https://graph.instagram.com/"
+
+	// Meta retires each Graph API version about two years after the next one
+	// comes out; v25.0 is available until July 2028.
+	defaultGraphVersion = "v25.0"
+)
+
+var graphVersionRe = regexp.MustCompile(`^v\d{1,3}\.\d{1,2}$`)
 
 func graphVersion(v string) string {
-	if v == "" {
-		return "v21.0"
+	if !graphVersionRe.MatchString(v) {
+		return defaultGraphVersion
 	}
 	return v
 }
 
-// metaVerify answers the GET handshake Meta sends when you register a webhook.
+// metaVerify answers the GET handshake Meta sends when you register a
+// webhook and reports whether the token was right.
 func metaVerify(w http.ResponseWriter, r *http.Request, verifyToken string) bool {
-	if r.Method != http.MethodGet {
-		return false
-	}
 	q := r.URL.Query()
 	if q.Get("hub.mode") == "subscribe" && verifyToken != "" && subtle.ConstantTimeCompare([]byte(q.Get("hub.verify_token")), []byte(verifyToken)) == 1 {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte(q.Get("hub.challenge")))
-	} else {
-		http.Error(w, "verification failed", http.StatusForbidden)
+		return true
 	}
-	return true
+	http.Error(w, "verification failed", http.StatusForbidden)
+	return false
 }
 
 func (a *App) graphGET(ctx context.Context, url, token string, out any) error {
@@ -45,11 +57,15 @@ func (a *App) graphGET(ctx context.Context, url, token string, out any) error {
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := a.HTTP.Do(req)
 	if err != nil {
-		return err
+		return scrubURL(err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
+		var ge graphError
+		if json.Unmarshal(b, &ge) == nil && ge.Error.Message != "" {
+			return fmt.Errorf("graph %d: %s", resp.StatusCode, truncate(ge.Error.Message, 300))
+		}
 		return fmt.Errorf("graph %d: %s", resp.StatusCode, truncate(string(b), 300))
 	}
 	return json.Unmarshal(b, out)
@@ -68,27 +84,59 @@ type graphError struct {
 	} `json:"error"`
 }
 
+// graphPOST makes a call that is safe to repeat.
 func (a *App) graphPOST(ctx context.Context, url, token string, body any, out any) error {
-	b, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+	req, err := graphRequest(ctx, url, token, body)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	return a.graphDo(req, out)
+	return a.graphDo(req, out, false)
 }
 
-func (a *App) graphDo(req *http.Request, out any) error {
-	resp, err := a.HTTP.Do(req)
+// graphSend makes a call that sends something to a customer.
+func (a *App) graphSend(ctx context.Context, url, token string, body any, out any) error {
+	req, err := graphRequest(ctx, url, token, body)
+	if err != nil {
+		return err
+	}
+	return a.graphDo(req, out, true)
+}
+
+func graphRequest(ctx context.Context, url, token string, body any) (*http.Request, error) {
+	b, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
+
+func (a *App) graphDo(req *http.Request, out any, sending bool) error {
+	var resp *http.Response
+	var err error
+	if sending {
+		resp, err = a.doSend(req)
+	} else if resp, err = a.HTTP.Do(req); err != nil {
+		err = scrubURL(err)
+	}
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readAnswer(resp, 1<<20)
+	if err != nil && sending && resp.StatusCode < 500 {
+		return err
+	}
 	if resp.StatusCode >= 300 {
 		var ge graphError
-		_ = json.Unmarshal(raw, &ge)
+		if json.Unmarshal(raw, &ge) != nil || ge.Error.Message == "" {
+			if sending && resp.StatusCode >= 500 {
+				// A gateway error page: Meta's servers may have acted on it.
+				return UnknownOutcomeError{fmt.Sprintf("graph returned %d", resp.StatusCode)}
+			}
+		}
 		msg := ge.Error.Message
 		if ge.Error.ErrorData.Details != "" {
 			msg += " (" + ge.Error.ErrorData.Details + ")"
@@ -106,13 +154,15 @@ func (a *App) graphDo(req *http.Request, out any) error {
 			return PermanentError{msg}
 		case ge.Error.Code == 190:
 			return PermanentError{"The access token is invalid or expired. Update it in the inbox settings."}
-		case resp.StatusCode >= 500 || resp.StatusCode == 429:
+		case resp.StatusCode >= 500 || resp.StatusCode == 429 || ge.Error.Code == 4 || ge.Error.Code == 613 || ge.Error.Code == 80007 || ge.Error.Code == 130429:
 			return fmt.Errorf("graph %d: %s", resp.StatusCode, msg)
 		}
 		return PermanentError{fmt.Sprintf("Meta rejected the message: %s", orDefault(msg, string(raw)))}
 	}
 	if out != nil {
-		return json.Unmarshal(raw, out)
+		if err := json.Unmarshal(raw, out); err != nil && !sending {
+			return err // for a send, 2xx is what counts; only the id is missing
+		}
 	}
 	return nil
 }
@@ -132,81 +182,61 @@ func checkMetaSignature(r *http.Request, body []byte, appSecret string) bool {
 type whatsAppChannel struct{ a *App }
 
 func (c *whatsAppChannel) Webhook(ctx context.Context, inbox *Inbox, w http.ResponseWriter, r *http.Request) {
-	var cfg WhatsAppConfig
-	_ = inbox.Decode(&cfg)
-	if metaVerify(w, r, cfg.VerifyToken) {
-		return
-	}
-	body := readBody(r)
-	if !checkMetaSignature(r, body, cfg.AppSecret) {
-		http.Error(w, "bad signature", http.StatusUnauthorized)
-		return
-	}
-	// Acknowledge fast; Meta retries anything slower than a few seconds.
-	w.WriteHeader(http.StatusOK)
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush() // send the 200 now, not after media downloads
-	}
+	c.a.metaInboxWebhook(ctx, inbox, w, r)
+}
 
-	var p struct {
-		Entry []struct {
-			Changes []struct {
-				Value struct {
-					Metadata struct {
-						PhoneNumberID string `json:"phone_number_id"`
-					} `json:"metadata"`
-					Contacts []struct {
-						WaID    string `json:"wa_id"`
-						Profile struct {
-							Name string `json:"name"`
-						} `json:"profile"`
-					} `json:"contacts"`
-					Messages []waMessage `json:"messages"`
-					Statuses []struct {
-						ID     string `json:"id"`
-						Status string `json:"status"`
-						Errors []struct {
-							Title string `json:"title"`
-						} `json:"errors"`
-					} `json:"statuses"`
-				} `json:"value"`
-			} `json:"changes"`
-		} `json:"entry"`
+type waValue struct {
+	Metadata struct {
+		PhoneNumberID string `json:"phone_number_id"`
+	} `json:"metadata"`
+	Contacts []struct {
+		WaID    string `json:"wa_id"`
+		Profile struct {
+			Name string `json:"name"`
+		} `json:"profile"`
+	} `json:"contacts"`
+	Messages []waMessage `json:"messages"`
+	Statuses []struct {
+		ID       string `json:"id"`
+		Status   string `json:"status"`
+		Callback string `json:"biz_opaque_callback_data"`
+		Errors   []struct {
+			Title     string `json:"title"`
+			ErrorData struct {
+				Details string `json:"details"`
+			} `json:"error_data"`
+		} `json:"errors"`
+	} `json:"statuses"`
+}
+
+// events handles the messages and receipts of one WhatsApp number.
+func (c *whatsAppChannel) events(ctx context.Context, inbox *Inbox, v waValue) error {
+	names := map[string]string{}
+	for _, ct := range v.Contacts {
+		names[ct.WaID] = ct.Profile.Name
 	}
-	if json.Unmarshal(body, &p) != nil {
-		return
-	}
-	bg := context.WithoutCancel(ctx)
-	for _, e := range p.Entry {
-		for _, ch := range e.Changes {
-			v := ch.Value
-			if v.Metadata.PhoneNumberID != "" && cfg.PhoneNumberID != "" && v.Metadata.PhoneNumberID != cfg.PhoneNumberID {
-				continue
-			}
-			names := map[string]string{}
-			for _, ct := range v.Contacts {
-				names[ct.WaID] = ct.Profile.Name
-			}
-			for _, m := range v.Messages {
-				c.ingest(bg, inbox, cfg, m, names[m.From])
-			}
-			for _, s := range v.Statuses {
-				switch s.Status {
-				case "delivered", "read":
-					c.a.MarkDelivered(bg, s.ID, s.Status)
-				case "failed":
-					reason := "WhatsApp couldn't deliver this message"
-					if len(s.Errors) > 0 {
-						reason = s.Errors[0].Title
-					}
-					var id string
-					if c.a.DB.Row(bg, `SELECT id FROM messages WHERE external_id = ?`, s.ID).Scan(&id) == nil {
-						c.a.setMessageStatus(bg, id, "failed", reason)
-					}
-				}
-			}
+	var first error
+	for _, m := range v.Messages {
+		if err := c.ingest(ctx, inbox, m, names[m.From]); err != nil && !skippable(err) && first == nil {
+			first = err
 		}
 	}
+	for _, s := range v.Statuses {
+		if s.Callback != "" && s.Status != "failed" {
+			c.a.settlePart(ctx, s.Callback, s.ID)
+		}
+		switch s.Status {
+		case "delivered", "read":
+			c.a.MarkDelivered(ctx, s.ID, s.Status)
+		case "failed":
+			reason := "WhatsApp couldn't deliver this message"
+			if len(s.Errors) > 0 {
+				reason = orDefault(s.Errors[0].ErrorData.Details, orDefault(s.Errors[0].Title, reason))
+			}
+			c.a.MarkFailed(ctx, s.ID, reason)
+		}
+	}
+	return first
 }
 
 type waMedia struct {
@@ -250,15 +280,16 @@ type waMessage struct {
 	} `json:"context"`
 }
 
-func (c *whatsAppChannel) ingest(ctx context.Context, inbox *Inbox, cfg WhatsAppConfig, m waMessage, profileName string) {
+func (c *whatsAppChannel) ingest(ctx context.Context, inbox *Inbox, m waMessage, profileName string) error {
+	if c.a.haveMessage(ctx, inbox.ID, m.ID) {
+		return nil
+	}
 	phone := "+" + strings.TrimPrefix(m.From, "+")
 	contact, err := c.a.ResolveContact(ctx, "whatsapp", m.From, ContactInput{Name: &profileName, Phone: &phone})
 	if err != nil {
-		c.a.Log.Warn("whatsapp contact", "err", err)
-		return
+		return err
 	}
 	content := m.Text.Body
-	var attachments []string
 	var media *waMedia
 	switch m.Type {
 	case "image":
@@ -285,45 +316,81 @@ func (c *whatsAppChannel) ingest(ctx context.Context, inbox *Inbox, cfg WhatsApp
 			content = "[" + m.Type + " message]"
 		}
 	}
+	var files []pendingMedia
 	if media != nil {
 		if media.Caption != "" {
 			content = media.Caption
 		}
-		if at, err := c.downloadMedia(ctx, cfg, media, m.Type); err == nil {
-			attachments = append(attachments, at.ID)
-		} else {
-			c.a.Log.Warn("whatsapp media", "err", err)
-			if content == "" {
-				content = "[" + m.Type + " couldn't be downloaded]"
-			}
-		}
+		files = append(files, pendingMedia{ID: media.ID, Name: orDefault(media.Filename, m.Type+extFor(normalizeMime(media.MimeType))), Mime: media.MimeType, Kind: m.Type})
 	}
-	conv, _, err := c.a.ReceiveMessage(ctx, InboundMessage{Inbox: inbox, Contact: contact, Content: content, ExternalID: m.ID,
-		Attachments: attachments, Meta: map[string]any{"wa_type": m.Type}})
-	if err != nil {
-		c.a.Log.Warn("whatsapp receive", "err", err)
-		return
-	}
-	if conv != nil && conv.Language == "" {
-		if l := DetectScript(content); l != "" {
-			_, _ = c.a.DB.X(ctx, `UPDATE conversations SET language = ? WHERE id = ?`, l, conv.ID)
-		}
-	}
+	return c.a.receiveWithMedia(ctx, InboundMessage{Inbox: inbox, Contact: contact, Content: content, ExternalID: m.ID,
+		Meta: map[string]any{"wa_type": m.Type}}, files)
 }
 
-func (c *whatsAppChannel) downloadMedia(ctx context.Context, cfg WhatsAppConfig, m *waMedia, kind string) (*Attachment, error) {
+func (c *whatsAppChannel) downloadMedia(ctx context.Context, inbox *Inbox, m pendingMedia) (*Attachment, error) {
+	var cfg WhatsAppConfig
+	_ = inbox.Decode(&cfg)
 	var info struct {
 		URL      string `json:"url"`
 		MimeType string `json:"mime_type"`
 	}
-	if err := c.a.graphGET(ctx, graphBase+graphVersion(cfg.APIVersion)+"/"+m.ID, cfg.AccessToken, &info); err != nil {
+	if err := c.a.graphGET(ctx, graphBase+graphVersion(cfg.APIVersion)+"/"+graphNode(m.ID), cfg.AccessToken, &info); err != nil {
 		return nil, err
 	}
-	name := m.Filename
-	if name == "" {
-		name = kind + extFor(info.MimeType)
+	return c.a.fetchToAttachment(ctx, info.URL, m.Name, info.MimeType, map[string]string{"Authorization": "Bearer " + cfg.AccessToken})
+}
+
+// templateComponents builds the variable parts of a template message. Body
+// values are text; a header takes text or a file; each URL button takes the
+// end of its address.
+func templateComponents(tpl map[string]any, fileURL func(string) (kind, link, name string)) []map[string]any {
+	text := func(vals []any) []map[string]any {
+		var ps []map[string]any
+		for _, p := range vals {
+			ps = append(ps, map[string]any{"type": "text", "text": fmt.Sprint(p)})
+		}
+		return ps
 	}
-	return c.a.fetchToAttachment(ctx, info.URL, name, info.MimeType, map[string]string{"Authorization": "Bearer " + cfg.AccessToken})
+	out := []map[string]any{}
+	if id, _ := tpl["header_file"].(string); id != "" {
+		if kind, link, name := fileURL(id); link != "" {
+			media := map[string]any{"link": link}
+			if kind == "document" {
+				media["filename"] = name
+			}
+			out = append(out, map[string]any{"type": "header", "parameters": []map[string]any{{"type": kind, kind: media}}})
+		}
+	} else if vals, ok := tpl["header"].([]any); ok && len(vals) > 0 {
+		out = append(out, map[string]any{"type": "header", "parameters": text(vals)})
+	}
+	if vals, ok := tpl["params"].([]any); ok && len(vals) > 0 {
+		out = append(out, map[string]any{"type": "body", "parameters": text(vals)})
+	}
+	if btns, ok := tpl["buttons"].(map[string]any); ok {
+		var keys []string
+		for k := range btns {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if v := fmt.Sprint(btns[k]); v != "" {
+				out = append(out, map[string]any{"type": "button", "sub_type": "url", "index": k, "parameters": text([]any{v})})
+			}
+		}
+	}
+	return out
+}
+
+func mediaKind(mimeType string) string {
+	switch {
+	case mimeType == "image/jpeg" || mimeType == "image/png":
+		return "image"
+	case strings.HasPrefix(mimeType, "video/"):
+		return "video"
+	case strings.HasPrefix(mimeType, "audio/"):
+		return "audio"
+	}
+	return "document"
 }
 
 func (c *whatsAppChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation, contact *Contact, msg *Message) (string, error) {
@@ -336,89 +403,82 @@ func (c *whatsAppChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversa
 	if to == "" {
 		return "", PermanentError{"the contact has no WhatsApp number"}
 	}
-	url := graphBase + graphVersion(cfg.APIVersion) + "/" + cfg.PhoneNumberID + "/messages"
-	var out struct {
-		Messages []struct {
-			ID string `json:"id"`
-		} `json:"messages"`
+	url := graphBase + graphVersion(cfg.APIVersion) + "/" + graphNode(cfg.PhoneNumberID) + "/messages"
+	parts, err := c.a.partsOf(ctx, msg)
+	if err != nil {
+		return "", err
 	}
-	base := map[string]any{"messaging_product": "whatsapp", "recipient_type": "individual", "to": to}
+	post := func(i int, kind string, fields map[string]any) error {
+		return parts.do(ctx, i, func() (string, error) {
+			body := map[string]any{"messaging_product": "whatsapp", "recipient_type": "individual", "to": to, "type": kind,
+				"biz_opaque_callback_data": partTag(msg.ID, i)}
+			for k, v := range fields {
+				body[k] = v
+			}
+			var out struct {
+				Messages []struct {
+					ID string `json:"id"`
+				} `json:"messages"`
+			}
+			if err := c.a.graphSend(ctx, url, cfg.AccessToken, body, &out); err != nil {
+				return "", err
+			}
+			if len(out.Messages) == 0 {
+				return "", nil
+			}
+			return out.Messages[0].ID, nil
+		})
+	}
 
 	// Approved template (needed outside the 24-hour window).
 	if tpl, ok := msg.Meta["wa_template"].(map[string]any); ok {
-		body := clone(base)
-		components := []map[string]any{}
-		if params, ok := tpl["params"].([]any); ok && len(params) > 0 {
-			var ps []map[string]any
-			for _, p := range params {
-				ps = append(ps, map[string]any{"type": "text", "text": fmt.Sprint(p)})
+		comps := templateComponents(tpl, func(id string) (string, string, string) {
+			for _, at := range msg.Attachments {
+				if at.ID == id {
+					return mediaKind(at.Mime), c.a.PublicURL() + at.URL, at.Filename
+				}
 			}
-			components = append(components, map[string]any{"type": "body", "parameters": ps})
-		}
-		body["type"] = "template"
-		body["template"] = map[string]any{"name": tpl["name"], "language": map[string]string{"code": fmt.Sprint(tpl["language"])}, "components": components}
-		if err := c.a.graphPOST(ctx, url, cfg.AccessToken, body, &out); err != nil {
-			return "", err
-		}
-		return firstID(out.Messages), nil
+			return "", "", ""
+		})
+		err := post(0, "template", map[string]any{"template": map[string]any{"name": tpl["name"],
+			"language": map[string]string{"code": fmt.Sprint(tpl["language"])}, "components": comps}})
+		return parts.last, err
 	}
 
-	prog := c.a.progressOf(msg)
-	lastID := prog.last
+	text := msg.Content
+	if msg.ContentType == "html" {
+		text = stripHTML(text)
+	}
+	n := 0
 	for i, at := range msg.Attachments {
-		if prog.sent(i) {
-			// Already delivered; the first part may have carried the text.
-			if i == 0 && !strings.HasPrefix(at.Mime, "audio/") && msg.Content != "" && len(msg.Content) < 1000 {
-				msg.Content = ""
-			}
-			continue
-		}
-		mediaID, err := c.uploadMedia(ctx, cfg, at)
-		if err != nil {
-			return "", err
-		}
-		kind := "document"
-		switch {
-		case strings.HasPrefix(at.Mime, "image/") && (strings.HasSuffix(at.Mime, "jpeg") || strings.HasSuffix(at.Mime, "png")):
-			kind = "image"
-		case strings.HasPrefix(at.Mime, "video/"):
-			kind = "video"
-		case strings.HasPrefix(at.Mime, "audio/"):
-			kind = "audio"
-		}
-		body := clone(base)
-		body["type"] = kind
-		media := map[string]any{"id": mediaID}
+		kind := mediaKind(at.Mime)
+		media := map[string]any{}
 		if kind == "document" {
 			media["filename"] = at.Filename
 		}
-		if i == 0 && kind != "audio" && msg.Content != "" && len(msg.Content) < 1000 {
-			media["caption"] = msg.Content
+		if i == 0 && kind != "audio" && text != "" && len([]rune(text)) < 1000 {
+			media["caption"] = text
+			text = ""
 		}
-		body[kind] = media
-		if err := c.a.graphPOST(ctx, url, cfg.AccessToken, body, &out); err != nil {
+		if _, done := parts.rows[n]; !done && n >= parts.legacy {
+			id, err := c.uploadMedia(ctx, cfg, at)
+			if err != nil {
+				return "", err
+			}
+			media["id"] = id
+		}
+		if err := post(n, kind, map[string]any{kind: media}); err != nil {
 			return "", err
 		}
-		lastID = firstID(out.Messages)
-		prog.mark(ctx, i, lastID)
-		if i == 0 && media["caption"] != nil {
-			msg.Content = ""
-		}
+		n++
 	}
-	if strings.TrimSpace(msg.Content) != "" && !prog.sent(len(msg.Attachments)) {
-		text := msg.Content
-		if msg.ContentType == "html" {
-			text = stripHTML(text)
-		}
-		body := clone(base)
-		body["type"] = "text"
-		body["text"] = map[string]any{"body": truncate(text, 4096), "preview_url": strings.Contains(text, "http")}
-		if err := c.a.graphPOST(ctx, url, cfg.AccessToken, body, &out); err != nil {
+	for _, piece := range splitText(text, 4096, runeLen) {
+		if err := post(n, "text", map[string]any{"text": map[string]any{"body": piece, "preview_url": strings.Contains(piece, "http")}}); err != nil {
 			return "", err
 		}
-		lastID = firstID(out.Messages)
+		n++
 	}
-	return lastID, nil
+	return parts.last, nil
 }
 
 func (c *whatsAppChannel) uploadMedia(ctx context.Context, cfg WhatsAppConfig, at Attachment) (string, error) {
@@ -436,7 +496,7 @@ func (c *whatsAppChannel) uploadMedia(ctx context.Context, cfg WhatsAppConfig, a
 	pw, _ := mw.CreatePart(h)
 	_, _ = pw.Write(data)
 	_ = mw.Close()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, graphBase+graphVersion(cfg.APIVersion)+"/"+cfg.PhoneNumberID+"/media", &buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, graphBase+graphVersion(cfg.APIVersion)+"/"+graphNode(cfg.PhoneNumberID)+"/media", &buf)
 	if err != nil {
 		return "", err
 	}
@@ -445,7 +505,7 @@ func (c *whatsAppChannel) uploadMedia(ctx context.Context, cfg WhatsAppConfig, a
 	var out struct {
 		ID string `json:"id"`
 	}
-	if err := c.a.graphDo(req, &out); err != nil {
+	if err := c.a.graphDo(req, &out, false); err != nil {
 		return "", err
 	}
 	return out.ID, nil
@@ -463,57 +523,96 @@ func (a *App) WhatsAppTemplates(ctx context.Context, inboxID string) ([]map[stri
 	if cfg.BusinessAccountID == "" {
 		return nil, Invalid("Add the WhatsApp Business Account ID to this inbox to load templates")
 	}
-	var out struct {
-		Data []map[string]any `json:"data"`
+	// Follow the pages by cursor; the "next" link Meta returns carries the
+	// access token.
+	list := []map[string]any{}
+	base := graphBase + graphVersion(cfg.APIVersion) + "/" + graphNode(cfg.BusinessAccountID) + "/message_templates?status=APPROVED&limit=100"
+	after := ""
+	for page := 0; page < 20; page++ {
+		var out struct {
+			Data   []map[string]any `json:"data"`
+			Paging struct {
+				Cursors struct {
+					After string `json:"after"`
+				} `json:"cursors"`
+				Next string `json:"next"`
+			} `json:"paging"`
+		}
+		u := base
+		if after != "" {
+			u += "&after=" + url.QueryEscape(after)
+		}
+		if err := a.graphGET(ctx, u, cfg.AccessToken, &out); err != nil {
+			return nil, Invalid("Meta didn't return the templates: %s", err.Error())
+		}
+		list = append(list, out.Data...)
+		if after = out.Paging.Cursors.After; after == "" || out.Paging.Next == "" {
+			break
+		}
 	}
-	url := graphBase + graphVersion(cfg.APIVersion) + "/" + cfg.BusinessAccountID + "/message_templates?status=APPROVED&limit=100"
-	if err := a.graphGET(ctx, url, cfg.AccessToken, &out); err != nil {
-		return nil, err
-	}
-	return out.Data, nil
+	return list, nil
+}
+
+// TemplateInput is an approved WhatsApp template with its values filled in.
+type TemplateInput struct {
+	Name       string            `json:"name"`
+	Language   string            `json:"language"`
+	Params     []string          `json:"params"`      // body variables
+	Header     []string          `json:"header"`      // header text variable
+	HeaderFile string            `json:"header_file"` // uploaded file for an image, video or document header
+	Buttons    map[string]string `json:"buttons"`     // button index -> end of its URL
+	Preview    string            `json:"preview"`
 }
 
 // SendWhatsAppTemplate sends an approved template into a conversation.
-func (a *App) SendWhatsAppTemplate(ctx context.Context, u *User, ip, convID, name, language string, params []string, preview string) (*Message, error) {
+func (a *App) SendWhatsAppTemplate(ctx context.Context, u *User, ip, convID string, in TemplateInput) (*Message, error) {
 	conv, err := a.GetConversation(ctx, u, convID)
 	if err != nil {
 		return nil, err
 	}
+	if !u.Can("conversations:reply") {
+		return nil, ErrForbidden
+	}
 	if conv.Channel != "whatsapp" {
 		return nil, Invalid("Templates are only for WhatsApp conversations")
 	}
-	if preview == "" {
-		preview = "Template: " + name
+	if strings.TrimSpace(in.Name) == "" {
+		return nil, Invalid("Pick a template")
 	}
-	ps := make([]any, len(params))
-	for i, p := range params {
-		ps[i] = p
+	tpl := map[string]any{"name": in.Name, "language": in.Language, "params": in.Params, "header": in.Header, "header_file": in.HeaderFile, "buttons": in.Buttons}
+	m := Message{SenderType: "agent", SenderID: u.ID, Content: orDefault(in.Preview, "Template: "+in.Name), Meta: map[string]any{"wa_template": tpl}}
+	var files []string
+	if in.HeaderFile != "" {
+		files = []string{in.HeaderFile}
 	}
-	m, err := a.addMessage(ctx, conv, Message{Kind: "outgoing", SenderType: "agent", SenderID: u.ID, Content: preview, Status: "pending",
-		Meta: map[string]any{"wa_template": map[string]any{"name": name, "language": language, "params": ps}}}, nil)
+	msg, err := a.storeOutgoing(ctx, conv, m, files, func(tx *db.Tx, m *Message) error { return a.markAnswered(ctx, tx, conv, m, u) })
 	if err != nil {
 		return nil, err
 	}
-	a.Enqueue(ctx, "send_message", map[string]string{"message_id": m.ID}, 0)
-	a.emit(ctx, "message.created", conv, m, nil)
-	return m, nil
+	a.recordLateAnswer(ctx, conv, msg.CreatedAt)
+	if fresh, err := a.getConv(ctx, conv.ID); err == nil {
+		conv = fresh
+	}
+	a.emit(ctx, "message.created", conv, msg, nil)
+	return msg, nil
 }
 
-func firstID(ms []struct {
-	ID string `json:"id"`
-}) string {
-	if len(ms) == 0 {
-		return ""
+// jobWhatsAppRead shows the customer blue ticks for the messages an agent
+// has opened. Inboxes choose this with send_read_receipts.
+func (a *App) jobWhatsAppRead(ctx context.Context, payload json.RawMessage) error {
+	var p struct {
+		InboxID string `json:"inbox_id"`
+		WamID   string `json:"wamid"`
 	}
-	return ms[0].ID
-}
-
-func clone(m map[string]any) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
+	_ = json.Unmarshal(payload, &p)
+	inbox, err := a.GetInbox(ctx, p.InboxID)
+	if err != nil || inbox.Channel != "whatsapp" {
+		return nil
 	}
-	return out
+	var cfg WhatsAppConfig
+	_ = inbox.Decode(&cfg)
+	return a.graphPOST(ctx, graphBase+graphVersion(cfg.APIVersion)+"/"+graphNode(cfg.PhoneNumberID)+"/messages", cfg.AccessToken,
+		map[string]any{"messaging_product": "whatsapp", "status": "read", "message_id": p.WamID}, nil)
 }
 
 // ================= Messenger and Instagram =================
@@ -521,103 +620,16 @@ func clone(m map[string]any) map[string]any {
 type metaChannel struct{ a *App }
 
 func (c *metaChannel) Webhook(ctx context.Context, inbox *Inbox, w http.ResponseWriter, r *http.Request) {
-	var cfg MetaConfig
-	_ = inbox.Decode(&cfg)
-	if metaVerify(w, r, cfg.VerifyToken) {
-		return
+	c.a.metaInboxWebhook(ctx, inbox, w, r)
+}
+
+// api is the address the inbox's token works at. Tokens from Instagram
+// Login belong to graph.instagram.com, Page tokens to graph.facebook.com.
+func (cfg MetaConfig) api() string {
+	if cfg.LoginType == "instagram" {
+		return instagramBase + graphVersion(cfg.APIVersion) + "/"
 	}
-	body := readBody(r)
-	if !checkMetaSignature(r, body, cfg.AppSecret) {
-		http.Error(w, "bad signature", http.StatusUnauthorized)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush() // send the 200 now, not after media downloads
-	}
-	var p struct {
-		Object string `json:"object"`
-		Entry  []struct {
-			ID        string `json:"id"`
-			Messaging []struct {
-				Sender struct {
-					ID string `json:"id"`
-				} `json:"sender"`
-				Recipient struct {
-					ID string `json:"id"`
-				} `json:"recipient"`
-				Message *struct {
-					Mid         string `json:"mid"`
-					Text        string `json:"text"`
-					IsEcho      bool   `json:"is_echo"`
-					Attachments []struct {
-						Type    string `json:"type"`
-						Payload struct {
-							URL string `json:"url"`
-						} `json:"payload"`
-					} `json:"attachments"`
-				} `json:"message"`
-				Postback *struct {
-					Title string `json:"title"`
-				} `json:"postback"`
-				Read *struct {
-					Mid string `json:"mid"`
-				} `json:"read"`
-			} `json:"messaging"`
-		} `json:"entry"`
-	}
-	if json.Unmarshal(body, &p) != nil {
-		return
-	}
-	bg := context.WithoutCancel(ctx)
-	own := cfg.PageID
-	if inbox.Channel == "instagram" {
-		own = cfg.InstagramID
-	}
-	for _, e := range p.Entry {
-		for _, ev := range e.Messaging {
-			if ev.Sender.ID == own {
-				continue // our own echo
-			}
-			if ev.Read != nil && ev.Read.Mid != "" {
-				c.a.MarkDelivered(bg, ev.Read.Mid, "read")
-				continue
-			}
-			content := ""
-			mid := ""
-			var attachments []string
-			if ev.Message != nil {
-				if ev.Message.IsEcho {
-					continue
-				}
-				content, mid = ev.Message.Text, ev.Message.Mid
-				for i, at := range ev.Message.Attachments {
-					if at.Payload.URL == "" {
-						continue
-					}
-					name := fmt.Sprintf("%s-%d", at.Type, i+1)
-					if saved, err := c.a.fetchToAttachment(bg, at.Payload.URL, name, "", nil); err == nil {
-						attachments = append(attachments, saved.ID)
-					}
-				}
-			} else if ev.Postback != nil {
-				content = ev.Postback.Title
-			} else {
-				continue
-			}
-			name := c.profileName(bg, cfg, ev.Sender.ID, inbox.Channel)
-			contact, err := c.a.ResolveContact(bg, inbox.Channel, ev.Sender.ID, ContactInput{Name: &name})
-			if err != nil {
-				continue
-			}
-			conv, _, err := c.a.ReceiveMessage(bg, InboundMessage{Inbox: inbox, Contact: contact, Content: content, ExternalID: mid, Attachments: attachments})
-			if err == nil && conv != nil && conv.Language == "" {
-				if l := DetectScript(content); l != "" {
-					_, _ = c.a.DB.X(bg, `UPDATE conversations SET language = ? WHERE id = ?`, l, conv.ID)
-				}
-			}
-		}
-	}
+	return graphBase + graphVersion(cfg.APIVersion) + "/"
 }
 
 func (c *metaChannel) profileName(ctx context.Context, cfg MetaConfig, psid, channel string) string {
@@ -629,7 +641,7 @@ func (c *metaChannel) profileName(ctx context.Context, cfg MetaConfig, psid, cha
 		Name     string `json:"name"`
 		Username string `json:"username"`
 	}
-	_ = c.a.graphGET(ctx, graphBase+graphVersion(cfg.APIVersion)+"/"+psid+"?fields="+fields, cfg.PageAccessToken, &out)
+	_ = c.a.graphGET(ctx, cfg.api()+graphNode(psid)+"?fields="+fields, cfg.PageAccessToken, &out)
 	if out.Name != "" {
 		return out.Name
 	}
@@ -642,24 +654,37 @@ func (c *metaChannel) profileName(ctx context.Context, cfg MetaConfig, psid, cha
 func (c *metaChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation, contact *Contact, msg *Message) (string, error) {
 	var cfg MetaConfig
 	_ = inbox.Decode(&cfg)
-	psid := c.a.ContactExternalID(ctx, contact.ID, inbox.Channel)
+	psid := c.a.recipientID(ctx, inbox, contact.ID)
 	if psid == "" {
 		return "", PermanentError{"no " + inbox.Channel + " id for this contact"}
 	}
-	sender := cfg.PageID
+	sender, limit, size := cfg.PageID, 2000, runeLen
 	if inbox.Channel == "instagram" {
-		sender = cfg.InstagramID
+		sender, limit, size = cfg.InstagramID, 1000, byteLen
 	}
-	url := graphBase + graphVersion(cfg.APIVersion) + "/" + sender + "/messages"
-	var out struct {
-		MessageID string `json:"message_id"`
+	url := cfg.api() + graphNode(sender) + "/messages"
+	parts, err := c.a.partsOf(ctx, msg)
+	if err != nil {
+		return "", err
 	}
-	prog := c.a.progressOf(msg)
-	last := prog.last
-	for i, at := range msg.Attachments {
-		if prog.sent(i) {
-			continue
-		}
+	post := func(i int, message map[string]any) error {
+		return parts.do(ctx, i, func() (string, error) {
+			body := map[string]any{"recipient": map[string]string{"id": psid}, "message": message}
+			if cfg.LoginType != "instagram" {
+				body["messaging_type"] = "RESPONSE"
+			}
+			if inbox.Channel == "messenger" {
+				message["metadata"] = partTag(msg.ID, i) // comes back in the echo
+			}
+			var out struct {
+				MessageID string `json:"message_id"`
+			}
+			err := c.a.graphSend(ctx, url, cfg.PageAccessToken, body, &out)
+			return out.MessageID, err
+		})
+	}
+	n := 0
+	for _, at := range msg.Attachments {
 		kind := "file"
 		switch {
 		case strings.HasPrefix(at.Mime, "image/"):
@@ -669,25 +694,24 @@ func (c *metaChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation
 		case strings.HasPrefix(at.Mime, "audio/"):
 			kind = "audio"
 		}
-		body := map[string]any{"recipient": map[string]string{"id": psid}, "messaging_type": "RESPONSE",
-			"message": map[string]any{"attachment": map[string]any{"type": kind, "payload": map[string]any{"url": c.a.PublicURL() + at.URL, "is_reusable": false}}}}
-		if err := c.a.graphPOST(ctx, url, cfg.PageAccessToken, body, &out); err != nil {
+		payload := map[string]any{"url": c.a.PublicURL() + at.URL}
+		if cfg.LoginType != "instagram" {
+			payload["is_reusable"] = false
+		}
+		if err := post(n, map[string]any{"attachment": map[string]any{"type": kind, "payload": payload}}); err != nil {
 			return "", err
 		}
-		last = out.MessageID
-		prog.mark(ctx, i, last)
+		n++
 	}
-	if strings.TrimSpace(msg.Content) != "" && !prog.sent(len(msg.Attachments)) {
-		text := msg.Content
-		if msg.ContentType == "html" {
-			text = stripHTML(text)
-		}
-		body := map[string]any{"recipient": map[string]string{"id": psid}, "messaging_type": "RESPONSE",
-			"message": map[string]any{"text": truncate(text, 2000)}}
-		if err := c.a.graphPOST(ctx, url, cfg.PageAccessToken, body, &out); err != nil {
+	text := msg.Content
+	if msg.ContentType == "html" {
+		text = stripHTML(text)
+	}
+	for _, piece := range splitText(text, limit, size) {
+		if err := post(n, map[string]any{"text": piece}); err != nil {
 			return "", err
 		}
-		last = out.MessageID
+		n++
 	}
-	return last, nil
+	return parts.last, nil
 }

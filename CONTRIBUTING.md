@@ -10,7 +10,7 @@ You need Go 1.26 or newer. There is no frontend build step: the agent app, widge
 go run ./cmd/hollr -data ./dev-data
 ```
 
-Open http://localhost:9000 and create an admin account. Edit files in `web/` and reload the page.
+Open the address it prints and create an admin account. Edit files in `web/` and reload the page.
 
 To test against Postgres:
 
@@ -27,8 +27,8 @@ go test -race ./...
 ```
 
 - Keep pull requests focused on one change.
-- Add or update tests for logic in `internal/core`.
-- Any new interface text needs an Arabic entry in `web/app/js/i18n.js`. If you don't read Arabic, say so in the PR and someone will help.
+- Add or update tests for logic in `internal/core`. They also run on Postgres: `HOLLR_TEST_PG=postgres://user:pass@localhost:5432 go test ./internal/core`.
+- Any new interface text needs an Arabic entry in `web/app/js/i18n.js`, error messages from Go included. `go test ./web` lists what is missing. If you don't read Arabic, say so in the PR and someone will help.
 - Check new layouts in both left-to-right and right-to-left (open your account menu at the bottom of the side rail and choose العربية).
 - New dependencies need a good reason. Hollr aims to stay a single small binary.
 

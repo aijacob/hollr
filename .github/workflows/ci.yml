@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "23 5 * * 1" # new advisories turn up without a commit
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -32,8 +35,21 @@ jobs:
           HOLLR_TEST_PG: postgres://hollr:hollr@127.0.0.1:5432
       - name: Fuzz the HTML sanitizer
         run: go test -run '^$' -fuzz FuzzSanitizeHTML -fuzztime 30s ./internal/core
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
       - run: go build -o hollr ./cmd/hollr
       - name: Boot against Postgres
         run: |
           ./hollr -addr 127.0.0.1:9000 -data /tmp/h -db "postgres://hollr:hollr@127.0.0.1:5432/hollr?sslmode=disable" &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:9000/healthz && exit 0; sleep 1; done; exit 1
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image and start it
+        run: |
+          docker build --build-arg VERSION=ci-test -t hollr:ci .
+          docker run --rm hollr:ci version | grep -q "hollr ci-test"
+          docker run -d --name hollr -p 127.0.0.1:9000:9000 hollr:ci
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:9000/healthz && exit 0; sleep 1; done
+          docker logs hollr; exit 1

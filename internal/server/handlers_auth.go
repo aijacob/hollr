@@ -16,12 +16,12 @@ func (s *Server) getSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) postSetup(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Workspace, Name, Email, Password string }
+	var in struct{ Token, Workspace, Name, Email, Password string }
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	res, err := s.app.Setup(r.Context(), in.Workspace, in.Name, in.Email, in.Password, clientIP(r), r.UserAgent())
+	res, err := s.app.Setup(r.Context(), in.Token, in.Workspace, in.Name, in.Email, in.Password, clientIP(r), r.UserAgent())
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -159,7 +159,13 @@ func (s *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 // ---- me ----
 
 func (s *Server) updateMe(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Name, Locale, Avatar, Password, CurrentPassword string }
+	var in struct {
+		Name            string  `json:"name"`
+		Locale          string  `json:"locale"`
+		Avatar          *string `json:"avatar"`
+		Password        string  `json:"password"`
+		CurrentPassword string  `json:"current_password"`
+	}
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
 		return
@@ -169,7 +175,7 @@ func (s *Server) updateMe(w http.ResponseWriter, r *http.Request) {
 	// password change leaves the profile untouched too.
 	if in.Password != "" {
 		if err := s.app.CheckPassword(r.Context(), u, in.CurrentPassword); err != nil {
-			s.fail(w, r, core.Invalid("Your current password is incorrect"))
+			s.fail(w, r, err)
 			return
 		}
 	}
@@ -203,7 +209,26 @@ func (s *Server) setAvailability(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// reauth asks for the password (and a code, with two-step verification on)
+// before changes that outlive the session.
+func (s *Server) reauth(r *http.Request, password, code string) error {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return core.ErrUnauthorized
+	}
+	return s.app.Reauth(r.Context(), userFrom(r), password, code, s.app.SessionStarted(r.Context(), c.Value))
+}
+
 func (s *Server) totpSetup(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Password, Code string }
+	if err := decode(r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if err := s.reauth(r, in.Password, in.Code); err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	secret, uri, qr, err := s.app.TOTPSetup(r.Context(), userFrom(r))
 	if err != nil {
 		s.fail(w, r, err)
@@ -227,13 +252,13 @@ func (s *Server) totpEnable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) totpDisableMe(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Password string }
+	var in struct{ Password, Code string }
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	u := userFrom(r)
-	if err := s.app.CheckPassword(r.Context(), u, in.Password); err != nil {
+	if err := s.reauth(r, in.Password, in.Code); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -254,12 +279,27 @@ func (s *Server) myAPIKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createAPIKey(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Name string }
+	var in struct {
+		Name        string   `json:"name"`
+		Password    string   `json:"password"`
+		Code        string   `json:"code"`
+		Permissions []string `json:"permissions"`
+		ExpiresDays int      `json:"expires_days"`
+	}
 	if err := decode(r, &in); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	k, err := s.app.CreateAPIKey(r.Context(), actor(r), userFrom(r), in.Name)
+	if in.ExpiresDays < 0 || in.ExpiresDays > 3650 {
+		s.fail(w, r, core.Invalid("Pick when the key expires"))
+		return
+	}
+	if err := s.reauth(r, in.Password, in.Code); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	k, err := s.app.CreateAPIKey(r.Context(), actor(r), userFrom(r), in.Name,
+		core.KeyLimits{Permissions: in.Permissions, ValidFor: time.Duration(in.ExpiresDays) * 24 * time.Hour})
 	if err != nil {
 		s.fail(w, r, err)
 		return

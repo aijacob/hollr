@@ -228,7 +228,7 @@ func TestWebhooksFailClosed(t *testing.T) {
 	if !checkMetaSignature(r, []byte("{}"), "app-secret") {
 		t.Fatal("valid Meta signature rejected")
 	}
-	if err := validateChannelConfig("whatsapp", map[string]any{"phone_number_id": "1", "access_token": "t"}); err == nil {
+	if err := validateChannelConfig("whatsapp", map[string]any{"phone_number_id": "1", "access_token": "t"}, true); err == nil {
 		t.Fatal("WhatsApp inbox saved without an app secret")
 	}
 }

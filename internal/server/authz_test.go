@@ -27,7 +27,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(a.Close)
-	return &env{t: t, app: a, h: New(a).Handler(), ctx: context.Background()}
+	return &env{t: t, app: a, h: New(a, Options{}).Handler(), ctx: context.Background()}
 }
 
 func (e *env) do(method, path, key string, body any, cookies ...*http.Cookie) (int, map[string]any, []byte, *http.Response) {
@@ -58,7 +58,7 @@ func (e *env) user(email, role string, teams ...string) (*core.User, string) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	k, err := e.app.CreateAPIKey(e.ctx, core.System, u, "k")
+	k, err := e.app.CreateAPIKey(e.ctx, core.System, u, "k", core.KeyLimits{})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestSocketPermissionsFollowRoleChanges(t *testing.T) {
 	// What the socket's keep-alive does on every ping.
 	r := httptest.NewRequest("GET", "/api/ws", nil)
 	r.Header.Set("Authorization", "Bearer "+key)
-	fresh := New(e.app).reauthorize(e.ctx, r, u.ID)
+	fresh := New(e.app, Options{}).reauthorize(e.ctx, r, u.ID)
 	if fresh == nil {
 		t.Fatal("still signed in")
 	}

@@ -325,6 +325,57 @@ CREATE INDEX idx_inbound_seen_age ON inbound_seen(created_at);
 ALTER TABLE jobs ADD COLUMN claimed_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE conversations ADD COLUMN sla_started_at BIGINT NOT NULL DEFAULT 0;
 `,
+	// 4: reliable sending and receiving, scoped credentials, channel health and
+	// report history.
+	`
+ALTER TABLE users ADD COLUMN totp_pending TEXT NOT NULL DEFAULT '';
+ALTER TABLE api_keys ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE api_keys ADD COLUMN permissions TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN job_key TEXT;
+DELETE FROM jobs WHERE kind = 'send_message' AND id NOT IN (SELECT MIN(id) FROM jobs WHERE kind = 'send_message' GROUP BY payload);
+UPDATE jobs SET job_key = 'send:' || substr(payload, 16, 26) WHERE kind = 'send_message' AND payload LIKE '{"message_id":"%';
+CREATE UNIQUE INDEX idx_jobs_key ON jobs(job_key);
+CREATE TABLE message_parts (
+	message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+	part INTEGER NOT NULL,
+	external_id TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	updated_at BIGINT NOT NULL,
+	PRIMARY KEY (message_id, part)
+);
+CREATE INDEX idx_parts_ext ON message_parts(external_id);
+CREATE TABLE inbox_health (
+	inbox_id TEXT PRIMARY KEY REFERENCES inboxes(id) ON DELETE CASCADE,
+	data TEXT NOT NULL DEFAULT '{}',
+	updated_at BIGINT NOT NULL
+);
+CREATE TABLE tool_runs (
+	run_key TEXT PRIMARY KEY,
+	conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+	tool TEXT NOT NULL,
+	status TEXT NOT NULL,
+	result TEXT NOT NULL DEFAULT '',
+	created_at BIGINT NOT NULL
+);
+CREATE INDEX idx_tool_runs_age ON tool_runs(created_at);
+CREATE TABLE resolutions (
+	id TEXT PRIMARY KEY,
+	conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+	agent_id TEXT NOT NULL DEFAULT '',
+	resolved_at BIGINT NOT NULL,
+	reopened_at BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_resolutions_at ON resolutions(resolved_at);
+CREATE INDEX idx_resolutions_conv ON resolutions(conversation_id);
+INSERT INTO resolutions (id, conversation_id, agent_id, resolved_at)
+	SELECT id, id, COALESCE(assignee_id, ''), resolved_at FROM conversations WHERE resolved_at > 0;
+ALTER TABLE conversations ADD COLUMN first_responder_id TEXT NOT NULL DEFAULT '';
+UPDATE conversations SET first_responder_id = COALESCE((SELECT m.sender_id FROM messages m WHERE m.conversation_id = conversations.id
+	AND m.kind = 'outgoing' AND m.sender_type = 'agent' ORDER BY m.created_at LIMIT 1), '') WHERE first_response_at > 0;
+ALTER TABLE conversations ADD COLUMN ai_handoff_at BIGINT NOT NULL DEFAULT 0;
+UPDATE conversations SET ai_handoff_at = updated_at WHERE EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.id
+	AND m.kind = 'note' AND m.sender_type = 'bot' AND m.content LIKE 'Handed off to the team:%');
+`,
 }
 
 // Migrate applies any migration that has not run yet.

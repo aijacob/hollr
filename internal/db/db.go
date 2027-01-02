@@ -119,6 +119,20 @@ func Contains(q string) string { return "%" + likeEscaper.Replace(q) + "%" }
 // Prefix is the pattern for "starts with q", with q taken literally.
 func Prefix(q string) string { return likeEscaper.Replace(q) + "%" }
 
+// Fold returns an expression that prepares col for a spelling-tolerant match
+// against FoldText of the search words: case, Arabic letter variants and
+// diacritics are ignored.
+func (d *DB) Fold(col string) string {
+	if d.Driver == "postgres" {
+		return "translate(lower(" + col + "), '" + foldFrom + foldDrop + "', '" + foldTo + "')"
+	}
+	return "hollr_fold(" + col + ")"
+}
+
+// FoldLike matches a folded col against one ? argument built with
+// Contains(FoldText(q)).
+func (d *DB) FoldLike(col string) string { return d.Fold(col) + ` LIKE ? ESCAPE '\'` }
+
 // Tx runs fn inside a transaction.
 func (d *DB) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 	stx, err := d.BeginTx(ctx, nil)

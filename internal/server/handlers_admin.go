@@ -2,7 +2,9 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +33,10 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if err := core.CanChangeTeams(userFrom(r), nil, in.TeamIDs); err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	u, err := s.app.CreateUser(r.Context(), actor(r), in)
 	if err != nil {
 		s.fail(w, r, err)
@@ -51,6 +57,16 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.RoleID != "" {
 		if err := s.app.CanGrantRole(r.Context(), userFrom(r), in.RoleID); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
+	if in.TeamIDs != nil {
+		target, err := s.app.GetUser(r.Context(), r.PathValue("id"))
+		if err == nil {
+			err = core.CanChangeTeams(userFrom(r), target.TeamIDs, in.TeamIDs)
+		}
+		if err != nil {
 			s.fail(w, r, err)
 			return
 		}
@@ -116,12 +132,38 @@ func (s *Server) saveTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t.ID = r.PathValue("id")
+	if t.ID != "" && t.MemberIDs != nil {
+		if err := s.guardTeam(r, t); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
 	out, err := s.app.SaveTeam(r.Context(), actor(r), t)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	writeJSON(w, 200, out)
+}
+
+// guardTeam applies the rule for handing out team access to an existing
+// team's member list.
+func (s *Server) guardTeam(r *http.Request, t core.Team) error {
+	teams, err := s.app.ListTeams(r.Context())
+	if err != nil {
+		return err
+	}
+	for _, cur := range teams {
+		if cur.ID != t.ID {
+			continue
+		}
+		was, now := slices.Sorted(slices.Values(cur.MemberIDs)), slices.Sorted(slices.Values(t.MemberIDs))
+		if slices.Equal(was, now) {
+			return nil
+		}
+		return core.CanChangeTeams(userFrom(r), nil, []string{t.ID})
+	}
+	return core.ErrNotFound
 }
 
 func (s *Server) deleteTeam(w http.ResponseWriter, r *http.Request) {
@@ -186,6 +228,9 @@ func (s *Server) listInboxes(w http.ResponseWriter, r *http.Request) {
 		p := s.app.PublicInbox(in)
 		if !u.Can("settings:inboxes") {
 			p.Config, p.WebhookURL = map[string]any{}, ""
+		} else {
+			h := s.app.Health(r.Context(), in.ID)
+			p.Health = &h
 		}
 		out = append(out, p)
 	}
@@ -205,10 +250,24 @@ func (s *Server) saveInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"inbox": out, "warning": err.Error()})
+		body := map[string]any{"inbox": out, "warning": err.Error()}
+		var ve core.ValidationError
+		if errors.As(err, &ve) {
+			body["warning_key"], body["warning_args"] = ve.Key, ve.Args
+		}
+		writeJSON(w, 200, body)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"inbox": out})
+}
+
+func (s *Server) checkInbox(w http.ResponseWriter, r *http.Request) {
+	list, err := s.app.CheckInbox(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, 200, list)
 }
 
 func (s *Server) deleteInbox(w http.ResponseWriter, r *http.Request) {
@@ -239,10 +298,11 @@ func (s *Server) listConfig(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, core.ErrForbidden)
 		return
 	}
-	var list []core.ConfigItem
+	list := []core.ConfigItem{}
 	var err error
-	if kind == "macro" && !userFrom(r).Can("macros:write") {
-		// Agents see shared macros and their own, not colleagues' personal ones.
+	if kind == "macro" {
+		// Shared macros and the caller's own: a colleague's personal macros
+		// stay personal, for macro managers too.
 		list, err = s.app.MacrosFor(r.Context(), userFrom(r))
 	} else {
 		list, err = s.app.ListConfig(r.Context(), kind)
@@ -250,6 +310,9 @@ func (s *Server) listConfig(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	for i := range list {
+		list[i] = core.PublicConfig(list[i])
 	}
 	writeJSON(w, 200, list)
 }
@@ -262,55 +325,60 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	item.Kind, item.ID = kind, r.PathValue("id")
-	// Agents may keep personal macros without macros:write.
-	if kind == "macro" && !userFrom(r).Can("macros:write") {
+	if err := s.guardConfig(r, kind, item.ID); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	// Agents may keep personal macros without macros:write, and a personal
+	// macro always belongs to whoever saves it.
+	if kind == "macro" {
 		var m core.Macro
 		_ = json.Unmarshal(item.Data, &m)
-		if m.Visibility != "user" || m.UserID != userFrom(r).ID {
+		if (m.Visibility == "user" && m.UserID != userFrom(r).ID) || (m.Visibility != "user" && !userFrom(r).Can("macros:write")) {
 			s.fail(w, r, core.ErrForbidden)
 			return
 		}
-		if item.ID != "" {
-			old, err := s.app.GetConfig(r.Context(), item.ID)
-			if err != nil {
-				s.fail(w, r, err)
-				return
-			}
-			var om core.Macro
-			_ = json.Unmarshal(old.Data, &om)
-			if om.UserID != userFrom(r).ID {
-				s.fail(w, r, core.ErrForbidden)
-				return
-			}
-		}
-	} else if !s.configPerm(r, kind, true) {
-		s.fail(w, r, core.ErrForbidden)
-		return
 	}
 	out, err := s.app.SaveConfig(r.Context(), actor(r), item)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 200, out)
+	writeJSON(w, 200, core.PublicConfig(*out))
+}
+
+// guardConfig checks that the caller may change a configuration item (or,
+// with no id, add one).
+func (s *Server) guardConfig(r *http.Request, kind, id string) error {
+	u := userFrom(r)
+	if kind != "macro" {
+		if !s.configPerm(r, kind, true) {
+			return core.ErrForbidden
+		}
+		return nil
+	}
+	if id == "" {
+		return nil
+	}
+	old, err := s.app.GetConfig(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	var m core.Macro
+	_ = json.Unmarshal(old.Data, &m)
+	if old.Kind != "macro" || (m.Visibility == "user" && m.UserID != u.ID) {
+		return core.ErrNotFound // someone else's personal macro
+	}
+	if m.Visibility != "user" && !u.Can("macros:write") {
+		return core.ErrForbidden
+	}
+	return nil
 }
 
 func (s *Server) deleteConfig(w http.ResponseWriter, r *http.Request) {
 	kind := r.PathValue("kind")
-	if kind == "macro" && !userFrom(r).Can("macros:write") {
-		old, err := s.app.GetConfig(r.Context(), r.PathValue("id"))
-		if err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		var m core.Macro
-		_ = json.Unmarshal(old.Data, &m)
-		if m.UserID != userFrom(r).ID {
-			s.fail(w, r, core.ErrForbidden)
-			return
-		}
-	} else if !s.configPerm(r, kind, true) {
-		s.fail(w, r, core.ErrForbidden)
+	if err := s.guardConfig(r, kind, r.PathValue("id")); err != nil {
+		s.fail(w, r, err)
 		return
 	}
 	if err := s.app.DeleteConfig(r.Context(), actor(r), kind, r.PathValue("id")); err != nil {
@@ -406,7 +474,7 @@ var settingPerms = map[string]string{
 	"sso":        "settings:integrations",
 }
 
-const masked = "••••••••"
+const masked = core.Masked
 
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
@@ -470,6 +538,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				err = core.Invalid("The public URL must start with https://")
 				break
 			}
+			// Sign-in links in emails are built from this address, so whoever
+			// sets it could collect them.
+			if g.BaseURL != s.app.General().BaseURL && !userFrom(r).Can("*") {
+				err = core.Invalid("Only an administrator can change the public URL")
+				break
+			}
 			if _, lerr := time.LoadLocation(g.Timezone); lerr != nil {
 				err = core.Invalid("Unknown timezone")
 				break
@@ -479,10 +553,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	case "ai":
 		var in core.AISettings
 		if err = decode(r, &in); err == nil {
-			if in.APIKey == masked {
-				in.APIKey = s.app.AI().APIKey
+			if in, err = s.app.CheckAI(in); err == nil {
+				err = s.app.SaveSetting(ctx, key, in)
 			}
-			err = s.app.SaveSetting(ctx, key, in)
 		}
 	case "assignment":
 		var in core.AssignmentSettings
@@ -515,12 +588,20 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 					}, strings.ToLower(p.Name)), "-"))
 				}
 				if p.ClientSecret == masked {
+					p.ClientSecret = ""
 					for _, o := range old.Providers {
-						if o.ID == p.ID {
-							p.ClientSecret = o.ClientSecret
+						if o.ID != p.ID {
+							continue
 						}
+						if o.ClientSecret != "" && strings.TrimRight(o.Issuer, "/") != strings.TrimRight(p.Issuer, "/") {
+							err = core.ErrSecretMoved
+						}
+						p.ClientSecret = o.ClientSecret
 					}
 				}
+			}
+			if err != nil {
+				break
 			}
 			for _, p := range in.Providers {
 				if p.DefaultRole == "" {
@@ -547,11 +628,20 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			err = s.app.SaveSetting(ctx, key, in)
 		}
 	case "smtp":
+		// Portal sign-in links go out through this server.
+		if !userFrom(r).Can("*") {
+			err = core.Invalid("Only an administrator can change email delivery")
+			break
+		}
 		var in core.SMTPSettings
 		if err = decode(r, &in); err == nil {
 			if in.Password == masked {
 				var old core.SMTPSettings
 				s.app.Setting("smtp", &old)
+				if old.Password != "" && (in.Host != old.Host || in.Port != old.Port || in.Security != old.Security) {
+					err = core.ErrSecretMoved
+					break
+				}
 				in.Password = old.Password
 			}
 			err = s.app.SaveSetting(ctx, key, in)
@@ -621,9 +711,19 @@ func (s *Server) hcDeleteCollection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// visibleArticles is the status an agent's article lists are limited to:
+// drafts are for the people who write them.
+func visibleArticles(u *core.User) string {
+	if u.Can("helpcenter:write") {
+		return ""
+	}
+	return "published"
+}
+
 func (s *Server) hcArticles(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	list, err := s.app.ListArticles(r.Context(), core.ArticleFilter{Locale: q.Get("locale"), CollectionID: q.Get("collection"), Status: q.Get("status"), Query: q.Get("q")})
+	list, err := s.app.ListArticles(r.Context(), core.ArticleFilter{Locale: q.Get("locale"), CollectionID: q.Get("collection"),
+		Status: orDefault(visibleArticles(userFrom(r)), q.Get("status")), Query: q.Get("q")})
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -632,7 +732,7 @@ func (s *Server) hcArticles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) hcArticle(w http.ResponseWriter, r *http.Request) {
-	x, err := s.app.GetArticle(r.Context(), r.PathValue("id"))
+	x, err := s.app.GetArticle(r.Context(), r.PathValue("id"), userFrom(r).Can("helpcenter:write"))
 	if err != nil {
 		s.fail(w, r, err)
 		return

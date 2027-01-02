@@ -309,22 +309,38 @@ func (a *App) runAction(ctx context.Context, u *User, actor Actor, conv *Convers
 	return Invalid("unknown action %q", act.Type)
 }
 
-// SystemReply sends a customer-visible message not written by a human agent
-// (automations, AI, CSAT prompts).
+// SystemReply sends a customer-visible message that isn't an answer: an
+// automation's text, a handoff notice. The customer is still waiting.
 func (a *App) SystemReply(ctx context.Context, conv *Conversation, content, senderType string) (*Message, error) {
+	return a.systemReply(ctx, conv, content, senderType, false)
+}
+
+// systemReply sends a message no agent wrote. answer marks a real answer by
+// the AI, which ends the customer's wait and counts as the first response.
+func (a *App) systemReply(ctx context.Context, conv *Conversation, content, senderType string, answer bool) (*Message, error) {
 	if strings.TrimSpace(content) == "" {
 		return nil, nil
 	}
 	bot := a.BotUser(ctx)
-	m, err := a.addMessage(ctx, conv, Message{Kind: "outgoing", SenderType: senderType, SenderID: bot.ID, Content: content, Status: "pending"}, nil)
+	before, err := a.getConv(ctx, conv.ID)
 	if err != nil {
 		return nil, err
 	}
-	now := db.Now()
-	_, _ = a.DB.X(ctx, `UPDATE conversations SET last_message_at = ?, last_preview = ?, updated_at = ? WHERE id = ?`, now, truncate(content, 140), now, conv.ID)
-	a.Enqueue(ctx, "send_message", map[string]string{"message_id": m.ID}, 0)
-	fresh, _ := a.getConv(ctx, conv.ID)
-	if fresh != nil {
+	m, err := a.storeOutgoing(ctx, conv, Message{SenderType: senderType, SenderID: bot.ID, Content: content}, nil, func(tx *db.Tx, m *Message) error {
+		_, err := tx.X(ctx, `UPDATE conversations SET last_message_at = ?, last_preview = ?, updated_at = ?,
+			waiting_since = CASE WHEN ? = 1 THEN 0 ELSE waiting_since END,
+			first_responder_id = CASE WHEN ? = 1 AND first_response_at = 0 THEN ? ELSE first_responder_id END,
+			first_response_at = CASE WHEN ? = 1 AND first_response_at = 0 THEN ? ELSE first_response_at END WHERE id = ?`,
+			m.CreatedAt, truncate(content, 140), m.CreatedAt, b2i(answer), b2i(answer), bot.ID, b2i(answer), m.CreatedAt, conv.ID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if answer {
+		a.recordLateAnswer(ctx, before, m.CreatedAt)
+	}
+	if fresh, err := a.getConv(ctx, conv.ID); err == nil {
 		conv = fresh
 	}
 	a.emit(ctx, "message.created", conv, m, nil)
@@ -511,7 +527,7 @@ func (a *App) ApplyMacro(ctx context.Context, u *User, ip, convID, macroID strin
 		_ = a.runAction(ctx, nil, actor, conv, act) // permission checked above
 	}
 	m.UseCount++
-	_, _ = a.DB.X(ctx, `UPDATE config_items SET data = ? WHERE id = ?`, mustJSON(m), item.ID)
+	_, _ = a.DB.X(ctx, `UPDATE config_items SET data = ? WHERE id = ? AND kind = 'macro'`, mustJSON(m), item.ID)
 	conv, _ = a.getConv(ctx, conv.ID)
 	return a.renderTemplate(ctx, m.Content, conv), conv, nil
 }

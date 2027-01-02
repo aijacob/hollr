@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -101,6 +102,13 @@ func (a *App) SaveConfig(ctx context.Context, actor Actor, c ConfigItem) (*Confi
 	if !json.Valid(c.Data) {
 		return nil, Invalid("Invalid configuration data")
 	}
+	if sealedKinds[c.Kind] {
+		data, err := a.unmaskConfig(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		c.Data = data
+	}
 	if err := a.validateConfig(c); err != nil {
 		return nil, err
 	}
@@ -110,21 +118,89 @@ func (a *App) SaveConfig(ctx context.Context, actor Actor, c ConfigItem) (*Confi
 	}
 	now := db.Now()
 	var err error
+	var res sql.Result
 	if c.ID == "" {
 		c.ID = db.NewID()
 		c.CreatedAt = now
 		_, err = a.DB.X(ctx, `INSERT INTO config_items (id, kind, name, data, enabled, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			c.ID, c.Kind, c.Name, stored, b2i(c.Enabled), c.Position, now, now)
 	} else {
-		_, err = a.DB.X(ctx, `UPDATE config_items SET name=?, data=?, enabled=?, position=?, updated_at=? WHERE id=? AND kind=?`,
+		res, err = a.DB.X(ctx, `UPDATE config_items SET name=?, data=?, enabled=?, position=?, updated_at=? WHERE id=? AND kind=?`,
 			c.Name, stored, b2i(c.Enabled), c.Position, now, c.ID, c.Kind)
 	}
 	if err != nil {
 		return nil, err
 	}
+	if res != nil {
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil, ErrNotFound
+		}
+	}
 	c.UpdatedAt = now
 	a.Audit(ctx, actor, c.Kind+".saved", c.Kind, c.ID, map[string]any{"name": c.Name})
 	return &c, nil
+}
+
+// PublicConfig returns an item as the settings pages may show it: signing
+// secrets and header values are masked.
+func PublicConfig(c ConfigItem) ConfigItem {
+	if !sealedKinds[c.Kind] {
+		return c
+	}
+	var data map[string]any
+	if json.Unmarshal(c.Data, &data) != nil {
+		c.Data = json.RawMessage("{}")
+		return c
+	}
+	if s, _ := data["secret"].(string); s != "" {
+		data["secret"] = Masked
+	}
+	if h, ok := data["headers"].(map[string]any); ok {
+		for k, v := range h {
+			if v != "" {
+				h[k] = Masked
+			}
+		}
+	}
+	c.Data = json.RawMessage(mustJSON(data))
+	return c
+}
+
+// unmaskConfig puts stored secrets back where the form sent the mask. Header
+// values travel to the item's URL, so they are only kept while it stays the
+// same.
+func (a *App) unmaskConfig(ctx context.Context, c ConfigItem) (json.RawMessage, error) {
+	var data, old map[string]any
+	if json.Unmarshal(c.Data, &data) != nil || data == nil {
+		return nil, Invalid("Invalid configuration data")
+	}
+	if c.ID != "" {
+		cur, err := a.GetConfig(ctx, c.ID)
+		if err != nil {
+			return nil, err
+		}
+		if cur.Kind != c.Kind {
+			return nil, ErrNotFound
+		}
+		_ = json.Unmarshal(cur.Data, &old)
+	}
+	if data["secret"] == Masked {
+		data["secret"] = cfgString(old["secret"]) // never sent, only signs
+	}
+	oldHeaders, _ := old["headers"].(map[string]any)
+	if h, ok := data["headers"].(map[string]any); ok {
+		for k, v := range h {
+			if v != Masked {
+				continue
+			}
+			was, known := oldHeaders[k]
+			if !known || cfgString(data["url"]) != cfgString(old["url"]) {
+				return nil, ErrSecretMoved
+			}
+			h[k] = was
+		}
+	}
+	return json.RawMessage(mustJSON(data)), nil
 }
 
 func (a *App) DeleteConfig(ctx context.Context, actor Actor, kind, id string) error {
@@ -153,8 +229,22 @@ func (a *App) validateConfig(c ConfigItem) error {
 		if err := a.CheckOutboundURL(x.URL, "The action URL"); err != nil {
 			return err
 		}
+		if len(x.Parameters) > 0 {
+			if err := checkSchema(x.Parameters); err != nil {
+				return Invalid("The parameters aren't a valid JSON Schema: %s", err.Error())
+			}
+		}
 		if strings.TrimSpace(x.Description) == "" {
 			return Invalid("Describe what the action does, so the AI knows when to use it")
+		}
+	case "mcp_server":
+		var m MCPServer
+		_ = json.Unmarshal(c.Data, &m)
+		if u, err := url.Parse(m.URL); err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
+			return Invalid("%s must be a full address, like https://example.com/hook", "The server URL")
+		}
+		if m.Customers && len(m.Allow) == 0 {
+			return Invalid("List the tools the customer-facing assistant may use")
 		}
 	case "status":
 		var s CustomStatus
@@ -215,6 +305,8 @@ type Webhook struct {
 	URL    string   `json:"url"`
 	Events []string `json:"events"`
 	Secret string   `json:"secret"`
+	// IncludeNotes also sends private notes. They are left out by default.
+	IncludeNotes bool `json:"include_notes"`
 }
 
 type CustomStatus struct {

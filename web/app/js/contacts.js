@@ -1,5 +1,5 @@
 // Contacts: searchable list, profile, duplicates and merging.
-import { h, mount, icon, t, toast, avatar, ago, fmtDate, channelIcon, modal, confirmDialog, debounce, field, empty } from "./ui.js";
+import { h, mount, icon, t, toast, avatar, ago, fmtDate, channelIcon, identityChannel, identityName, modal, confirmDialog, debounce, field, empty } from "./ui.js";
 import { S, api, go, can } from "./main.js";
 
 export default async function contacts(root, params) {
@@ -34,6 +34,8 @@ export default async function contacts(root, params) {
   load();
 }
 
+const statusName = (s) => (S.boot.statuses.find((x) => x.data?.slug === s)?.name) || t({ open: "Open", pending: "Pending", snoozed: "Snoozed", resolved: "Resolved", closed: "Closed" }[s] || s);
+
 async function profile(root, id) {
   let c, convs, dups;
   try { [c, convs, dups] = await Promise.all([api("/contacts/" + id), api(`/contacts/${id}/conversations`), api(`/contacts/${id}/duplicates`)]); }
@@ -64,10 +66,10 @@ async function profile(root, id) {
           fieldIn(t("Name"), "name"), fieldIn(t("Email"), "email", "email"), fieldIn(t("Phone"), "phone", "tel"), fieldIn(t("Language"), "language"),
           attrDefs.map((a) => field(a.name, h("input", { value: c.attributes?.[a.data.key] ?? "", disabled: !editable, onchange: (e) => save({ attributes: { [a.data.key]: e.target.value || null } }) }))),
           field(t("Notes"), h("textarea", { rows: 4, disabled: !editable, value: c.notes || "", onchange: (e) => save({ notes: e.target.value }) })),
-          c.identities?.length ? h("div.field", h("label", t("Channels")), h("div.tag-list", c.identities.map((i) => h("span.chip.plain", { title: i.external_id }, channelIcon(i.channel.split(":")[0].replace("livechat_user", "livechat"), 12), i.channel, " ", h("small", { dir: "ltr" }, i.external_id.slice(0, 24)))))) : null),
+          c.identities?.length ? h("div.field", h("label", t("Channels")), h("div.tag-list", c.identities.map((i) => h("span.chip.plain", { title: i.external_id }, channelIcon(identityChannel(i.channel), 12), identityName(i.channel), " ", h("small", { dir: "ltr" }, i.external_id.slice(0, 24)))))) : null),
         h("section.card", h("h2", t("Conversations")),
           convs.length ? h("div.hist-list", convs.map((x) => h("a.hist", { href: "/c/" + x.number, "data-link": true }, channelIcon(x.channel, 14),
-            h("span", h("b.num", "#" + x.number), " ", h("bdi", { dir: "auto" }, x.subject || x.last_preview)), h("span.status-pill." + x.status, x.status), h("small", ago(x.last_message_at))))) :
+            h("span", h("b.num", "#" + x.number), " ", h("bdi", { dir: "auto" }, x.subject || x.last_preview)), h("span.status-pill." + x.status, statusName(x.status)), h("small", ago(x.last_message_at))))) :
             h("p.muted", t("No conversations yet."))))));
   };
   draw();

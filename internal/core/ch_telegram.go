@@ -7,11 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
-	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -70,22 +69,29 @@ func (c *telegramChannel) api(ctx context.Context, token, method string, body an
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	return c.do(req, out)
+	return c.do(req, out, strings.HasPrefix(method, "send"))
 }
 
-func (c *telegramChannel) do(req *http.Request, out any) error {
-	resp, err := c.a.HTTP.Do(req)
+// do performs a Bot API request. sending marks calls that reach a customer,
+// which aren't repeated when their outcome is unknown.
+func (c *telegramChannel) do(req *http.Request, out any, sending bool) error {
+	var resp *http.Response
+	var err error
+	if sending {
+		resp, err = c.a.doSend(req)
+	} else {
+		resp, err = c.a.HTTP.Do(req)
+	}
 	if err != nil {
 		// The request URL carries the bot token; keep it out of errors, which
 		// end up in logs and on failed messages.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return fmt.Errorf("telegram: %w", err)
+		return fmt.Errorf("telegram: %w", scrubURL(err))
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := readAnswer(resp, 4<<20)
+	if err != nil && sending {
+		return err
+	}
 	var env struct {
 		OK          bool            `json:"ok"`
 		Result      json.RawMessage `json:"result"`
@@ -93,6 +99,9 @@ func (c *telegramChannel) do(req *http.Request, out any) error {
 		ErrorCode   int             `json:"error_code"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
+		if sending && (resp.StatusCode < 300 || resp.StatusCode >= 500) {
+			return UnknownOutcomeError{fmt.Sprintf("telegram returned %d", resp.StatusCode)}
+		}
 		return fmt.Errorf("telegram: %s", truncate(string(raw), 200))
 	}
 	if !env.OK {
@@ -127,9 +136,11 @@ func (c *telegramChannel) Webhook(ctx context.Context, inbox *Inbox, w http.Resp
 	var cfg TelegramConfig
 	_ = inbox.Decode(&cfg)
 	if cfg.WebhookSecret == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Telegram-Bot-Api-Secret-Token")), []byte(cfg.WebhookSecret)) != 1 {
+		c.a.webhookProblem(ctx, inbox.ID, inbox.Channel, "bad_signature", "the secret token didn't match; save the inbox again to register the webhook")
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	c.a.noteWebhook(ctx, inbox.ID)
 	var u tgUpdate
 	if err := json.Unmarshal(readBody(r), &u); err != nil {
 		w.WriteHeader(http.StatusOK)
@@ -149,7 +160,7 @@ func (c *telegramChannel) Poll(ctx context.Context, inbox *Inbox) error {
 	var cfg TelegramConfig
 	_ = inbox.Decode(&cfg)
 	if cfg.Mode != "polling" || cfg.BotToken == "" {
-		return nil
+		return errNotPolled
 	}
 	// After a week without updates Telegram may restart update ids at a
 	// random value, possibly below our cursor; an old cursor is dropped so
@@ -159,7 +170,11 @@ func (c *telegramChannel) Poll(ctx context.Context, inbox *Inbox) error {
 		offset = 0
 	}
 	var updates []tgUpdate
-	if err := c.api(ctx, cfg.BotToken, "getUpdates", map[string]any{"offset": offset, "timeout": 0, "allowed_updates": []string{"message"}}, &updates); err != nil {
+	if err := c.api(ctx, cfg.BotToken, "getUpdates", map[string]any{"offset": offset, "timeout": 25, "allowed_updates": []string{"message"}}, &updates); err != nil {
+		select { // don't hammer a server that is refusing us
+		case <-ctx.Done():
+		case <-time.After(15 * time.Second):
+		}
 		return err
 	}
 	if len(updates) == 0 {
@@ -167,6 +182,7 @@ func (c *telegramChannel) Poll(ctx context.Context, inbox *Inbox) error {
 	}
 	last := int64(0)
 	var ierr error
+	ctx = context.WithoutCancel(ctx) // finish storing what was fetched
 	for _, u := range updates {
 		if err := c.ingest(ctx, inbox, cfg, u); err != nil && !skippable(err) {
 			ierr = err // stop here; this update and later ones come again next poll
@@ -175,8 +191,7 @@ func (c *telegramChannel) Poll(ctx context.Context, inbox *Inbox) error {
 		last = u.UpdateID
 	}
 	if last != 0 {
-		c.a.updateInboxConfig(ctx, inbox, "last_update_id", last)
-		c.a.updateInboxConfig(ctx, inbox, "last_update_at", time.Now().UnixMilli())
+		c.a.updateInboxConfig(ctx, inbox, map[string]any{"last_update_id": last, "last_update_at": time.Now().UnixMilli()})
 	}
 	return ierr
 }
@@ -231,38 +246,37 @@ func (c *telegramChannel) ingest(ctx context.Context, inbox *Inbox, cfg Telegram
 	case m.Contact != nil:
 		content = "📞 " + m.Contact.PhoneNumber
 	}
-	var attachments []string
+	extID := fmt.Sprintf("tg:%d:%d", m.Chat.ID, m.MessageID)
+	if c.a.haveMessage(ctx, inbox.ID, extID) {
+		return nil
+	}
+	var media []pendingMedia
 	if file != nil {
-		var f struct {
-			FilePath string `json:"file_path"`
-		}
-		if err := c.api(ctx, cfg.BotToken, "getFile", map[string]string{"file_id": file.FileID}, &f); err == nil && f.FilePath != "" {
-			name := file.FileName
-			if name == "" {
-				name = kind + extFor(file.MimeType)
-				if name == kind {
-					if i := strings.LastIndex(f.FilePath, "."); i >= 0 {
-						name += f.FilePath[i:]
-					}
-				}
-			}
-			if at, err := c.a.fetchToAttachment(ctx, "https://api.telegram.org/file/bot"+cfg.BotToken+"/"+f.FilePath, name, file.MimeType, nil); err == nil {
-				attachments = append(attachments, at.ID)
-			}
+		media = append(media, pendingMedia{ID: file.FileID, Name: file.FileName, Mime: file.MimeType, Kind: kind})
+	}
+	return c.a.receiveWithMedia(ctx, InboundMessage{Inbox: inbox, Contact: contact, Content: content, ExternalID: extID}, media)
+}
+
+func (c *telegramChannel) downloadMedia(ctx context.Context, inbox *Inbox, m pendingMedia) (*Attachment, error) {
+	var cfg TelegramConfig
+	_ = inbox.Decode(&cfg)
+	var f struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := c.api(ctx, cfg.BotToken, "getFile", map[string]string{"file_id": m.ID}, &f); err != nil {
+		return nil, err
+	}
+	if f.FilePath == "" {
+		return nil, errors.New("telegram returned no file path")
+	}
+	name := m.Name
+	if name == "" {
+		if name = m.Kind + extFor(m.Mime); name == m.Kind {
+			name += path.Ext(f.FilePath)
 		}
 	}
-	conv, _, err := c.a.ReceiveMessage(ctx, InboundMessage{Inbox: inbox, Contact: contact, Content: content,
-		ExternalID: fmt.Sprintf("tg:%d:%d", m.Chat.ID, m.MessageID), Attachments: attachments})
-	if err == nil && conv != nil && conv.Language == "" {
-		lang := DetectScript(content)
-		if lang == "" && m.From.LanguageCode != "" {
-			lang = m.From.LanguageCode
-		}
-		if lang != "" {
-			_, _ = c.a.DB.X(ctx, `UPDATE conversations SET language = ? WHERE id = ?`, lang, conv.ID)
-		}
-	}
-	return err
+	at, err := c.a.fetchToAttachment(ctx, "https://api.telegram.org/file/bot"+cfg.BotToken+"/"+f.FilePath, name, m.Mime, nil)
+	return at, scrubURL(err)
 }
 
 func (c *telegramChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation, contact *Contact, msg *Message) (string, error) {
@@ -272,55 +286,65 @@ func (c *telegramChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversa
 	if chatID == "" {
 		return "", PermanentError{"no Telegram chat for this contact"}
 	}
-	prog := c.a.progressOf(msg)
-	last := prog.last
-	for i, at := range msg.Attachments {
-		if prog.sent(i) {
-			continue
-		}
-		data, err := c.a.readAttachment(at)
-		if err != nil {
-			continue
-		}
-		method, field := "sendDocument", "document"
-		if strings.HasPrefix(at.Mime, "image/") && at.Size < 10<<20 {
-			method, field = "sendPhoto", "photo"
-		}
-		var buf bytes.Buffer
-		mw := multipart.NewWriter(&buf)
-		_ = mw.WriteField("chat_id", chatID)
-		h := textproto.MIMEHeader{}
-		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, field, at.Filename))
-		h.Set("Content-Type", at.Mime)
-		pw, _ := mw.CreatePart(h)
-		_, _ = pw.Write(data)
-		_ = mw.Close()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+cfg.BotToken+"/"+method, &buf)
-		if err != nil {
-			return "", err
-		}
-		req.Header.Set("Content-Type", mw.FormDataContentType())
-		var out struct {
-			MessageID int64 `json:"message_id"`
-		}
-		if err := c.do(req, &out); err != nil {
-			return "", err
-		}
-		last = fmt.Sprintf("tg:%s:%d", chatID, out.MessageID)
-		prog.mark(ctx, i, last)
+	parts, err := c.a.partsOf(ctx, msg)
+	if err != nil {
+		return "", err
 	}
-	if strings.TrimSpace(msg.Content) != "" && !prog.sent(len(msg.Attachments)) {
-		text := msg.Content
-		if msg.ContentType == "html" {
-			text = stripHTML(text)
-		}
-		var out struct {
-			MessageID int64 `json:"message_id"`
-		}
-		if err := c.api(ctx, cfg.BotToken, "sendMessage", map[string]any{"chat_id": chatID, "text": truncate(text, 4096)}, &out); err != nil {
+	type sent struct {
+		MessageID int64 `json:"message_id"`
+	}
+	n := 0
+	for _, at := range msg.Attachments {
+		err := parts.do(ctx, n, func() (string, error) {
+			data, err := c.a.readAttachment(at)
+			if err != nil {
+				return "", PermanentError{"the attachment " + at.Filename + " is missing"}
+			}
+			method, field := "sendDocument", "document"
+			if strings.HasPrefix(at.Mime, "image/") && at.Size < 10<<20 {
+				method, field = "sendPhoto", "photo"
+			}
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			_ = mw.WriteField("chat_id", chatID)
+			h := textproto.MIMEHeader{}
+			h.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, field, at.Filename))
+			h.Set("Content-Type", at.Mime)
+			pw, _ := mw.CreatePart(h)
+			_, _ = pw.Write(data)
+			_ = mw.Close()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+cfg.BotToken+"/"+method, &buf)
+			if err != nil {
+				return "", scrubURL(err)
+			}
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+			var out sent
+			if err := c.do(req, &out, true); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("tg:%s:%d", chatID, out.MessageID), nil
+		})
+		if err != nil {
 			return "", err
 		}
-		last = fmt.Sprintf("tg:%s:%d", chatID, out.MessageID)
+		n++
 	}
-	return last, nil
+	text := msg.Content
+	if msg.ContentType == "html" {
+		text = stripHTML(text)
+	}
+	for _, piece := range splitText(text, 4096, utf16Len) {
+		err := parts.do(ctx, n, func() (string, error) {
+			var out sent
+			if err := c.api(ctx, cfg.BotToken, "sendMessage", map[string]any{"chat_id": chatID, "text": piece}, &out); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("tg:%s:%d", chatID, out.MessageID), nil
+		})
+		if err != nil {
+			return "", err
+		}
+		n++
+	}
+	return parts.last, nil
 }

@@ -1,5 +1,5 @@
 // Settings: workspace, channels, team, workflow, AI, integrations, security.
-import { h, mount, icon, t, toast, modal, confirmDialog, field, toggle, select, copyBtn, channelIcon, avatar, ago, fmtDateTime, empty, lang } from "./ui.js";
+import { h, mount, icon, t, toast, modal, confirmDialog, field, toggle, select, copyBtn, channelIcon, avatar, ago, fmtDate, fmtDateTime, empty, serverText } from "./ui.js";
 import { S, api, go, can, reloadBoot } from "./main.js";
 
 const SECTIONS = [
@@ -11,7 +11,7 @@ const SECTIONS = [
     ["tags", "Tags", "tag", "settings:tags"], ["statuses", "Custom statuses", "check", "settings:tags"], ["attributes", "Custom attributes", "note", "settings:tags"]] },
   { group: "AI", items: [["ai", "AI and translation", "sparkle", "settings:ai"], ["ai-actions", "AI actions", "bolt", "settings:ai"], ["mcp", "MCP servers", "api", "settings:ai"]] },
   { group: "Integrations", items: [["webhooks", "Webhooks", "api", "settings:integrations"], ["api-keys", "API keys", "key", "settings:integrations"],
-    ["sso", "Single sign-on", "lock", "settings:integrations"], ["email", "Email delivery", "mail", "settings:general"], ["portal", "Customer portal", "globe", "settings:general"]] },
+    ["sso", "Single sign-on", "lock", "settings:integrations"], ["email", "Email delivery", "mail", "*"], ["portal", "Customer portal", "globe", "settings:general"]] },
   { group: "Security", items: [["audit", "Activity log", "shield", "audit:read"]] },
 ];
 
@@ -40,7 +40,20 @@ const TZS = (() => { try { return Intl.supportedValuesOf("timeZone"); } catch { 
 const LANGS = [["en", "English"], ["ar", "العربية"]];
 const PRIOS = ["low", "normal", "high", "urgent"];
 
+const MASK = "••••••••"; // what the server shows for a stored secret
+
 const PAGES = {};
+
+// proof asks for the password, and a code when two-step verification is on,
+// before a change that could lock someone out or open a second way in.
+function proof() {
+  const pw = h("input", { type: "password", autocomplete: "current-password" });
+  const code = S.me.totp_enabled ? h("input.code-input", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: 7 }) : null;
+  return {
+    fields: [field(t("Your password"), pw, t("Leave empty if you only sign in with SSO.")), code ? field(t("Code from your authenticator app"), code) : null],
+    values: () => ({ password: pw.value, code: code?.value || "" }),
+  };
+}
 
 // ---------- profile ----------
 PAGES.profile = async (el) => {
@@ -54,27 +67,36 @@ PAGES.profile = async (el) => {
   const drawTwoFA = () => mount(twofa, me.totp_enabled
     ? [h("p", h("span.chip.ok", icon("shield", 12), t("On")), " ", t("You'll be asked for a code from your authenticator app when you sign in.")),
        h("button.btn", { onclick: () => {
-         const pw = h("input", { type: "password", autocomplete: "current-password" });
-         modal(t("Turn off two-step verification"), field(t("Confirm your password"), pw), { actions: [{ label: t("Cancel") }, { label: t("Turn off"), danger: true, onClick: async () => {
-           await api("/me/2fa/disable", { method: "POST", body: { password: pw.value } }); me.totp_enabled = false; drawTwoFA(); } }] });
+         const p = proof();
+         modal(t("Turn off two-step verification"), p.fields, { actions: [{ label: t("Cancel") }, { label: t("Turn off"), danger: true, onClick: async () => {
+           await api("/me/2fa/disable", { method: "POST", body: p.values() }); me.totp_enabled = false; drawTwoFA(); } }] });
        } }, t("Turn off"))]
     : [h("p.muted", t("Protect your account with a code from an app like Google Authenticator, 1Password or Authy.")),
-       h("button.btn.primary", { onclick: async () => {
-         const r = await api("/me/2fa/setup", { method: "POST" });
+       h("button.btn.primary", { onclick: () => {
+         const p = proof();
+         modal(t("Set up two-step verification"), p.fields, { actions: [{ label: t("Cancel") }, { label: t("Continue"), primary: true, onClick: async () => showQR(await api("/me/2fa/setup", { method: "POST", body: p.values() })) }] });
+       } }, t("Set up"))]);
+  const showQR = (r) => {
          const code = h("input.code-input", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: 7 });
          modal(t("Set up two-step verification"), [h("ol.steps", h("li", t("Scan this code with your authenticator app.")), h("li", t("Enter the 6-digit code it shows."))),
            h("img.qr", { src: r.qr, alt: t("QR code"), width: 200, height: 200 }), h("p.muted.small", t("Can't scan? Enter this key:"), " ", h("code", r.secret)), field(t("Code"), code)],
            { actions: [{ label: t("Cancel") }, { label: t("Turn on"), primary: true, onClick: async () => { await api("/me/2fa/enable", { method: "POST", body: { code: code.value } }); me.totp_enabled = true; drawTwoFA(); toast(t("Two-step verification is on")); } }] });
-       } }, t("Set up"))]);
+  };
   const drawKeys = async () => {
     const list = await api("/me/api-keys");
-    mount(keys, list.length ? h("table.table", h("tbody", list.map((k) => h("tr", h("td", h("b", k.name)), h("td", h("code", k.prefix + "…")), h("td.muted", k.last_used_at ? t("Used {t}", { t: ago(k.last_used_at) }) : t("Never used")),
+    mount(keys, list.length ? h("table.table", h("tbody", list.map((k) => h("tr", h("td", h("b", k.name)), h("td", h("code", k.prefix + "…")), keyLimits(k), h("td.muted", k.last_used_at ? t("Used {t}", { t: ago(k.last_used_at) }) : t("Never used")),
       h("td.right", h("button.btn.sm.danger.ghost", { onclick: async () => { if (await confirmDialog(t("Revoke this key?"), t("Anything using it stops working immediately."), { label: t("Revoke") })) { await api("/me/api-keys/" + k.id, { method: "DELETE" }); drawKeys(); } } }, t("Revoke"))))))) : h("p.muted", t("No keys yet.")),
       h("button.btn", { onclick: () => {
         const n = h("input", { placeholder: t("e.g. Zapier, internal dashboard") });
-        modal(t("New API key"), field(t("Name"), n), { actions: [{ label: t("Cancel") }, { label: t("Create key"), primary: true, onClick: async () => {
-          const k = await api("/me/api-keys", { method: "POST", body: { name: n.value } });
-          modal(t("Copy your key now"), [h("p", t("It won't be shown again. It acts with your permissions.")), h("div.secret", h("code", k.key), copyBtn(k.key)),
+        const p = proof(), perms = new Set();
+        let days = "90";
+        const list = h("div.check-list", { hidden: true }, S.boot.permissions.filter((x) => can(x.Key)).map((x) => h("label.check", h("input", { type: "checkbox", onchange: (e) => e.target.checked ? perms.add(x.Key) : perms.delete(x.Key) }), t(x.Label))));
+        modal(t("New API key"), [field(t("Name"), n),
+          field(t("Expires"), select([{ value: "30", label: t("In 30 days") }, { value: "90", label: t("In 90 days") }, { value: "365", label: t("In a year") }, { value: "0", label: t("Never") }], days, (v) => (days = v))),
+          field(t("Access"), select([{ value: "all", label: t("Everything you can do") }, { value: "some", label: t("Only what you pick") }], "all", (v) => { list.hidden = v === "all"; if (v === "all") { perms.clear(); list.querySelectorAll("input").forEach((x) => (x.checked = false)); } })), list, p.fields], { actions: [{ label: t("Cancel") }, { label: t("Create key"), primary: true, onClick: async () => {
+          if (!list.hidden && !perms.size) throw new Error(t("Pick at least one permission"));
+          const k = await api("/me/api-keys", { method: "POST", body: { name: n.value, expires_days: +days, permissions: [...perms], ...p.values() } });
+          modal(t("Copy your key now"), [h("p", t("It won't be shown again. It never does more than you can.")), h("div.secret", h("code", k.key), copyBtn(k.key)),
             h("p.muted.small", t("Use it as: Authorization: Bearer <key>"))]); drawKeys();
         } }] });
       } }, icon("plus", 14), t("New API key")));
@@ -89,19 +111,22 @@ PAGES.profile = async (el) => {
   drawTwoFA(); drawKeys();
 };
 
+const keyLimits = (k) => h("td.muted", [k.permissions?.length ? t("Limited access") : t("Full access"), " · ",
+  !k.expires_at ? t("never expires") : k.expires_at < Date.now() ? h("span.danger-text", t("expired")) : t("until {d}", { d: fmtDate(k.expires_at) })]);
+
 // ---------- general ----------
 PAGES.general = async (el) => {
   const g = await api("/settings/general");
   const f = {
     name: h("input", { value: g.name }), logo: h("input", { value: g.logo || "", type: "url", placeholder: "https://…/logo.svg" }),
-    accent: h("input", { type: "color", value: g.accent || "#FFC83D" }), base: h("input", { value: g.base_url || "", type: "url", placeholder: "https://support.yourcompany.com", dir: "ltr" }),
+    accent: h("input", { type: "color", value: g.accent || "#FFC83D" }), base: h("input", { value: g.base_url || "", type: "url", placeholder: "https://support.yourcompany.com", dir: "ltr", disabled: !can("*") }),
     lang: select(LANGS.map(([v, l]) => ({ value: v, label: l })), g.default_language || "en", () => {}),
     tz: select(TZS, g.timezone || "Asia/Dubai", () => {}),
     auto: h("input", { type: "number", min: 0, value: g.auto_resolve_days || 0 }), csat: h("input", { type: "number", min: 0, value: g.csat_delay_minutes || 0 }),
   };
   page(el, t("General"), t("How your workspace looks and behaves."),
     h("section.card", field(t("Workspace name"), f.name), field(t("Logo URL"), f.logo), field(t("Brand colour"), f.accent, t("Used for the chat widget launcher and emails.")),
-      field(t("Public URL"), f.base, t("The address customers and channel webhooks reach Hollr on. Needed for Telegram, Meta webhooks and email links.")),
+      field(t("Public URL"), f.base, t("The address customers and channel webhooks reach Hollr on. Needed for Telegram, Meta webhooks and email links.") + (can("*") ? "" : " " + t("Only an administrator can change it."))),
       field(t("Default language"), f.lang), field(t("Timezone"), f.tz, t("Used for business hours, reports and snooze times.")),
       field(t("Auto-resolve pending conversations after (days)"), f.auto, t("0 turns it off. Only affects conversations waiting on the customer.")),
       field(t("Send the rating survey after (minutes)"), f.csat, t("Wait time after resolving before the survey goes out.")),
@@ -128,9 +153,66 @@ PAGES.inboxes = async (el, qs) => {
     welcome,
     h("div.inbox-grid", list.map((i) => h("button.inbox-card", { onclick: () => editInbox(el, i) },
       h("span.ch-ic", channelIcon(i.channel, 20)), h("b", i.name), h("small", t(CH[i.channel]?.label || i.channel)),
-      h("span.chip" + (i.enabled ? ".ok" : ""), i.enabled ? t("On") : t("Off")), i.ai_enabled ? h("span.chip.ai", icon("sparkle", 11), t("AI")) : null)),
+      h("span.chip" + (i.enabled ? ".ok" : ""), i.enabled ? t("On") : t("Off")), i.ai_enabled ? h("span.chip.ai", icon("sparkle", 11), t("AI")) : null, troubled(i) ? h("span.chip.danger", t("Needs attention")) : null)),
       h("button.inbox-card.add", { onclick: () => pickChannel(el) }, icon("plus", 22), h("b", t("Add a channel")))));
 };
+
+// An inbox needs attention when its latest attempt at something failed.
+function troubled(i) {
+  const s = i.health;
+  return i.enabled && s && (s.last_problem_at > s.last_webhook_at || s.last_send_err_at > s.last_send_ok_at || s.last_poll_err_at > s.last_poll_ok_at);
+}
+const PROBLEMS = {
+  bad_signature: "Messages arrived with a signature that doesn't match the app secret, so they were refused.",
+  bad_verify_token: "Meta tried to verify the callback URL with a different verify token.",
+  other_account: "Messages arrived for an account that no inbox here is set up for.",
+};
+function healthBox(i) {
+  const s = i.health;
+  if (!s) return null;
+  const rows = [], row = (ok, text, detail, at) => rows.push(h("li" + (ok ? ".ok" : ".fail"), icon(ok ? "check" : "x", 14), h("span", text, at ? h("small.muted", " " + ago(at)) : null, detail ? h("small.detail", { dir: "auto" }, detail) : null)));
+  if (s.last_problem_at > s.last_webhook_at) row(false, t(PROBLEMS[s.last_problem] || "A webhook was refused."), s.problem_detail, s.last_problem_at);
+  else if (s.last_webhook_at) row(true, t("Last message from the channel"), "", s.last_webhook_at);
+  if (s.last_poll_err_at > s.last_poll_ok_at) row(false, t("Checking for new messages failed"), s.last_poll_error, s.last_poll_err_at);
+  else if (s.last_poll_ok_at) row(true, t("Last check for new messages"), "", s.last_poll_ok_at);
+  if (s.last_send_err_at > s.last_send_ok_at) row(false, t("The last message couldn't be sent"), s.last_send_error, s.last_send_err_at);
+  else if (s.last_send_ok_at) row(true, t("Last message sent"), "", s.last_send_ok_at);
+  return rows.length ? h("ul.checks", rows) : null;
+}
+
+const CHECKS = {
+  inbox_on: ["", "This inbox is turned off"],
+  token: ["The access token works", "Meta doesn't accept the access token"],
+  account: ["", "The token belongs to a different account than the ID above"],
+  app_secret: ["The app secret is right", "The app secret doesn't belong to the app that made this token"],
+  permissions: ["The token may send and receive messages", "The token is missing a permission. Make a new one that includes it", "Couldn't read the token's permissions"],
+  token_expires: ["", "The access token expires. Use a permanent one from a system user"],
+  business_account: ["", "Add the WhatsApp Business Account ID, so Hollr can subscribe to messages for you"],
+  subscribed: ["Meta sends this account's messages to your app", "Meta isn't sending this account's messages to your app. Save the inbox to subscribe it", "Couldn't check whether the account is subscribed"],
+  webhook_received: ["Messages reach Hollr", "Nothing has arrived yet. Send a message to this account from another phone, then check again"],
+  webhook_bad_signature: ["", PROBLEMS.bad_signature], webhook_bad_verify_token: ["", PROBLEMS.bad_verify_token], webhook_other_account: ["", PROBLEMS.other_account],
+  last_send: ["", "The last message couldn't be sent"],
+  public_url: ["", "Meta only calls https addresses. Set the public URL in Settings, General"],
+};
+function checkButton(inbox) {
+  const out = h("div");
+  return h("div.field", h("button.btn", { onclick: async (e) => {
+    const b = e.currentTarget; b.disabled = true; mount(out, h("p.muted", t("Checking…")));
+    try {
+      const list = await api(`/inboxes/${inbox.id}/check`, { method: "POST" });
+      mount(out, h("ul.checks", list.map((c) => {
+        const [ok, bad, unknown] = CHECKS[c.key] || [c.key, c.key];
+        const text = c.status === "ok" ? ok : c.status === "unknown" ? unknown || bad : bad;
+        return h("li." + c.status, icon(c.status === "ok" ? "check" : c.status === "fail" ? "x" : "clock", 14), h("span", t(text), c.detail ? h("small.detail", { dir: "auto" }, c.detail) : null));
+      })), h("details.adv", h("summary", t("Still nothing? Check these in Meta")), steps(
+        t("The app is in Live mode. In Development mode only people with a role in the app reach you."),
+        t("Instagram only: in the Instagram app, Settings → Messages and story replies → Message controls → Allow access to messages is on."),
+        t("Under Webhooks, the object is Page for Messenger, Instagram for Instagram and WhatsApp Business Account for WhatsApp."),
+        t("The fields listed above are subscribed."))));
+    } catch (x) { mount(out, h("p.danger-text", x.message)); }
+    b.disabled = false;
+  } }, icon("refresh", 14), t("Check setup")), out);
+}
 
 function pickChannel(el) {
   const m = modal(t("Add a channel"), h("div.channel-pick", Object.entries(CH).map(([k, v]) => h("button.channel-opt", { onclick: () => { m.close(); editInbox(el, { channel: k, name: t(v.label), enabled: true, csat_enabled: true, config: {} }); } },
@@ -150,6 +232,7 @@ function editInbox(el, inbox) {
   const ilang = select([{ value: "", label: t("Detect automatically") }, ...LANGS.map(([v, l]) => ({ value: v, label: l }))], inbox.language || "", () => {});
   const webhook = inbox.webhook_url;
   const ch = inbox.channel;
+  if (isNew && ch === "api") c.secret = rand(24);
   let specific = [];
   if (ch === "livechat") {
     const origins = h("textarea", { rows: 2, value: (c.allowed_origins || []).join("\n"), placeholder: "https://www.example.com", dir: "ltr" });
@@ -170,34 +253,72 @@ function editInbox(el, inbox) {
         h("pre.code", verify)),
     ];
   } else if (ch === "email") {
+    const oauth = h("div", { hidden: c.auth_type !== "oauth2" },
+      field(t("Token address"), inp("oauth_token_url", { dir: "ltr", placeholder: "https://login.microsoftonline.com/TENANT/oauth2/v2.0/token" })),
+      h("div.row-2", field(t("Client ID"), inp("oauth_client_id", { dir: "ltr" })), field(t("Client secret"), secret("oauth_client_secret"))),
+      field(t("Refresh token"), secret("oauth_refresh_token"), t("Leave empty for app-only access (Microsoft 365 client credentials).")),
+      field(t("Scope"), inp("oauth_scope", { dir: "ltr", placeholder: "https://outlook.office365.com/.default" })));
+    const oauthBox = h("div", field(t("Sign-in method"), select([{ value: "", label: t("Password") }, { value: "oauth2", label: "OAuth 2.0 (XOAUTH2)" }], c.auth_type || "", (v) => { c.auth_type = v; oauth.hidden = v !== "oauth2"; }),
+      t("Applies to both IMAP and SMTP. Microsoft 365 needs OAuth.")), oauth);
     specific = [
       h("div.row-2", field(t("Support address"), inp("address", { type: "email", dir: "ltr" })), field(t("From name"), inp("from_name"))),
       h("h4", t("Incoming (IMAP)")),
       h("div.row-2", field(t("IMAP host"), inp("imap_host", { dir: "ltr", placeholder: "imap.zoho.com" })), field(t("Port"), inp("imap_port", { type: "number", placeholder: "993" }))),
       h("div.row-2", field(t("Username"), inp("imap_user", { dir: "ltr" })), field(t("Password or app password"), secret("imap_password"))),
       field(t("Folder"), inp("imap_folder", { placeholder: "INBOX", dir: "ltr" }), t("Checked every minute. The first check imports the last 3 days of unread mail.")),
+      inbox.health?.unknown_mail_via && c.sender_check !== "off" && !c.auth_server ? h("div.callout", icon("shield", 18), h("div", h("b", t("Senders can't be verified yet")),
+        h("p", t("Your mail server calls itself {s}. If that is your own server, enter it below so Hollr can tell real senders from forged ones.", { s: inbox.health.unknown_mail_via })))) : null,
+      h("details.adv", h("summary", t("Sender verification")),
+        h("p.muted", t("Anyone can write any From address. Hollr links an email to an existing customer only when your mail server confirmed the sender (SPF, DKIM or DMARC). Everyone else gets a separate contact.")),
+        field(t("Your mail server's name"), inp("auth_server", { dir: "ltr", placeholder: "mx.yourcompany.com" }), t("As it appears in the Authentication-Results header. Leave empty for Gmail, Microsoft 365 and other large providers.")),
+        toggle(t("Verify senders"), c.sender_check !== "off", (v) => (c.sender_check = v ? "" : "off"), t("Turn this off only if your mail server already rejects forged mail."))),
       h("h4", t("Outgoing (SMTP)")),
       h("div.row-2", field(t("SMTP host"), inp("smtp_host", { dir: "ltr", placeholder: "smtp.zoho.com" })), field(t("Port"), inp("smtp_port", { type: "number", placeholder: "587" }))),
       h("div.row-2", field(t("Username"), inp("smtp_user", { dir: "ltr" })), field(t("Password or app password"), secret("smtp_password"))),
       field(t("Security"), select([{ value: "starttls", label: "STARTTLS (587)" }, { value: "tls", label: "TLS (465)" }, { value: "none", label: t("None") }], c.smtp_security || "starttls", (v) => (c.smtp_security = v))),
+      oauthBox,
       field(t("Signature"), h("textarea", { rows: 3, value: c.signature || "", oninput: (e) => (c.signature = e.target.value) })),
     ];
   } else if (ch === "whatsapp") {
     specific = [
-      steps(t("In Meta for Developers, create an app with the WhatsApp product and add your number."), t("Copy the phone number ID and a permanent access token (from a system user) below."),
-        t("Save, then paste the callback URL and verify token into WhatsApp → Configuration and subscribe to messages.")),
-      h("div.row-2", field(t("Phone number ID"), inp("phone_number_id", { dir: "ltr" })), field(t("WhatsApp Business Account ID"), inp("business_account_id", { dir: "ltr" }), t("Needed to send templates."))),
-      field(t("Access token"), secret("access_token")), field(t("App secret"), secret("app_secret"), t("Used to verify that webhooks really come from Meta.")),
-      webhookBox(webhook, c.verify_token),
+      steps([metaLink("https://developers.facebook.com/apps", t("In Meta for Developers, create an app with the WhatsApp product and add your number."))],
+        t("Under WhatsApp → Configuration, paste the callback URL and verify token below and subscribe to messages."),
+        t("Copy the phone number ID and the WhatsApp Business Account ID from WhatsApp → API setup."),
+        [metaLink("https://business.facebook.com/settings/system-users", t("Create a system user and give it a token that never expires, with whatsapp_business_messaging and whatsapp_business_management."))]),
+      webhookBox(["messages"]),
+      h("div.row-2", field(t("Phone number ID"), inp("phone_number_id", { dir: "ltr" })), field(t("WhatsApp Business Account ID"), inp("business_account_id", { dir: "ltr" }), t("Needed to send templates and to receive messages."))),
+      field(t("Access token"), secret("access_token")), field(t("App secret"), secret("app_secret"), t("App settings → Basic. Proves that messages really come from Meta.")),
+      toggle(t("Show customers when their message was read"), c.send_read_receipts, (v) => (c.send_read_receipts = v), t("Sends WhatsApp's blue ticks when an agent opens the conversation.")),
     ];
-  } else if (ch === "messenger" || ch === "instagram") {
+  } else if (ch === "messenger") {
     specific = [
-      steps(t("In Meta for Developers, add Messenger (and Instagram) to your app and connect your Page."), t("Generate a Page access token and paste it below."),
-        t("Save, then add the callback URL and verify token under Webhooks and subscribe to messages.")),
-      ch === "messenger" ? field(t("Page ID"), inp("page_id", { dir: "ltr" })) : field(t("Instagram account ID"), inp("instagram_id", { dir: "ltr" })),
-      field(t("Page access token"), secret("page_access_token")), field(t("App secret"), secret("app_secret")),
-      webhookBox(webhook, c.verify_token),
+      steps([metaLink("https://developers.facebook.com/apps", t("In Meta for Developers, add Messenger to your app."))],
+        t("Under Messenger → Settings, paste the callback URL and verify token below and subscribe to the fields listed."),
+        t("Find the Page ID on your Facebook Page under About → Page transparency."),
+        longToken(), t("Save. Hollr subscribes the Page to your app for you.")),
+      webhookBox(META_FIELDS),
+      field(t("Page ID"), inp("page_id", { dir: "ltr", inputmode: "numeric" })),
+      field(t("Page access token"), secret("page_access_token")), field(t("App secret"), secret("app_secret"), t("App settings → Basic. Proves that messages really come from Meta.")),
     ];
+  } else if (ch === "instagram") {
+    const box = h("div");
+    const draw = () => {
+      const ig = c.login_type === "instagram";
+      mount(box, ig ? steps([metaLink("https://developers.facebook.com/apps", t("In Meta for Developers, add Instagram to your app and open API setup with Instagram login."))],
+          t("Generate a token for your account there, and copy the account ID shown next to it."),
+          t("Paste the callback URL and verify token below on the same screen and subscribe to the fields listed."), t("Copy the Instagram app secret from that screen. It isn't the one under App settings → Basic."))
+        : steps(t("Your Instagram account must be a professional account linked to a Facebook Page."),
+          [metaLink("https://developers.facebook.com/apps", t("In Meta for Developers, add Messenger and Webhooks to your app."))],
+          t("Under Webhooks, pick the Instagram object, paste the callback URL and verify token below and subscribe to the fields listed."),
+          longToken(), t("Find the Instagram account ID in Meta Business settings → Accounts → Instagram accounts.")),
+        webhookBox(ig ? ["messages", "messaging_postbacks", "messaging_seen", "message_echoes"] : ["messages", "messaging_postbacks", "messaging_seen"]),
+        field(t("Instagram account ID"), inp("instagram_id", { dir: "ltr", inputmode: "numeric" })),
+        field(ig ? t("Instagram access token") : t("Page access token"), secret("page_access_token"), ig ? t("Starts with IGA. Hollr renews it before it runs out.") : t("The token of the linked Facebook Page.")),
+        ig ? field(t("Instagram app secret"), secret("instagram_app_secret")) : field(t("App secret"), secret("app_secret"), t("App settings → Basic. Proves that messages really come from Meta.")),
+        ig ? null : field(t("Instagram app secret (only if messages are refused)"), secret("instagram_app_secret"), t("If you set up the webhook on the Instagram product screen, Meta signs with that screen's secret instead.")));
+    };
+    draw();
+    specific = [field(t("How your app connects"), select([{ value: "facebook", label: t("Facebook Login, through the linked Page") }, { value: "instagram", label: t("Instagram Login, without a Page") }], c.login_type || "facebook", (v) => { c.login_type = v; draw(); })), box];
   } else if (ch === "telegram") {
     specific = [
       steps(t("Message @BotFather on Telegram and send /newbot."), t("Paste the token it gives you below.")),
@@ -206,16 +327,21 @@ function editInbox(el, inbox) {
     ];
   } else if (ch === "api") {
     specific = [
-      field(t("Callback URL"), inp("callback_url", { dir: "ltr", placeholder: "https://your-app.com/hollr" }), t("Agent replies are POSTed here, signed with X-Hollr-Signature.")),
-      webhook ? h("div.field", h("label", t("Send customer messages to")), h("pre.code", `POST ${webhook}\nX-Hollr-Secret: ${c.secret === "••••••••" ? "<your secret>" : c.secret || "<saved on create>"}\n\n{"contact": {"id": "user-42", "name": "Sara"}, "content": "Hello"}`)) : null,
+      field(t("Callback URL"), inp("callback_url", { dir: "ltr", placeholder: "https://your-app.com/hollr" }), t("Agent replies are POSTed here, signed with X-Hollr-Signature. Without one, replies are only stored for your app to fetch.")),
+      field(t("Secret"), h("div.secret", h("code", c.secret === MASK ? t("Stored. Make a new one if you lost it.") : c.secret || ""), c.secret && c.secret !== MASK ? copyBtn(c.secret) : null,
+        h("button.btn.sm", { onclick: (e) => { c.secret = rand(24); const box = e.currentTarget.parentElement; mount(box, h("code", c.secret), copyBtn(c.secret)); } }, t("New secret"))), t("Copy it now. It isn't shown again after you save.")),
+      webhook ? h("div.field", h("label", t("Send customer messages to")), h("pre.code", `POST ${webhook}\nX-Hollr-Secret: <your secret>\n\n{"contact": {"id": "user-42", "name": "Sara"}, "content": "Hello"}`)) : null,
     ];
   }
+  const meta = ["whatsapp", "messenger", "instagram"].includes(ch);
   const m = modal(isNew ? t("Add {c}", { c: t(CH[ch].label) }) : inbox.name, [
+    isNew ? null : healthBox(inbox),
     field(t("Inbox name"), name),
     ...specific,
+    meta && !isNew ? checkButton(inbox) : null,
     h("h4", t("Handling")),
     field(t("Team"), team, t("New conversations go to this team.")), field(t("Language"), ilang),
-    toggle(t("Enabled"), enabled, (v) => (enabled = v)),
+    toggle(t("Enabled"), enabled, (v) => (enabled = v), t("You can save an inbox that is turned off before everything is filled in.")),
     toggle(t("AI assistant answers first"), ai, (v) => (ai = v), S.boot.ai.enabled ? t("Hands off to your team when it can't help.") : t("Set up AI in Settings → AI first.")),
     toggle(t("Send a rating survey after resolving"), csat, (v) => (csat = v)),
   ], { wide: true, actions: [
@@ -227,17 +353,28 @@ function editInbox(el, inbox) {
     { label: isNew ? t("Create inbox") : t("Save"), primary: true, onClick: async () => {
       const body = { ...inbox, name: name.value, config: c, enabled, ai_enabled: ai, csat_enabled: csat, team_id: team.value, language: ilang.value };
       const r = await api("/inboxes" + (isNew ? "" : "/" + inbox.id), { method: isNew ? "POST" : "PUT", body });
-      if (r.warning) toast(r.warning, "error"); else toast(t("Saved"));
+      if (r.warning) toast(serverText(r, "warning"), "error"); else toast(t("Saved"));
       await reloadBoot(); await PAGES.inboxes(el, new URLSearchParams());
-      if (isNew && ["livechat", "whatsapp", "messenger", "instagram", "api"].includes(ch)) editInbox(el, r.inbox);
+      if (isNew && (meta || ch === "livechat" || ch === "api")) editInbox(el, r.inbox);
     } },
   ].filter(Boolean) });
 }
 
-function webhookBox(url, token) {
-  if (!url) return h("p.callout", t("Save once to get your callback URL and verify token."));
-  return h("div.field", h("label", t("Callback URL")), h("div.secret", h("code", url), copyBtn(url)),
-    h("label", t("Verify token")), h("div.secret", h("code", token || ""), copyBtn(token || "")));
+const META_FIELDS = ["messages", "messaging_postbacks", "message_deliveries", "message_reads", "message_echoes"];
+const metaLink = (href, text) => h("a", { href, target: "_blank", rel: "noopener" }, text);
+const longToken = () => [metaLink("https://business.facebook.com/settings/system-users", t("Create a system user, give it your Page and make a token that never expires, with pages_messaging, pages_manage_metadata and, for Instagram, instagram_manage_messages.")),
+  " ", t("A token from the Graph API Explorer stops working after about an hour.")];
+
+// One address and token serve every WhatsApp, Messenger and Instagram inbox,
+// because Meta only takes one per app.
+function webhookBox(fields) {
+  const w = S.boot.meta_webhook;
+  if (!w) return null;
+  return h("div.field", h("label", t("Callback URL")), h("div.secret", h("code", w.url), copyBtn(w.url)),
+    h("label", t("Verify token")), h("div.secret", h("code", w.verify_token), copyBtn(w.verify_token)),
+    h("p.hint", t("Fields to subscribe to:"), " ", fields.map((f) => [h("code", f), " "])),
+    h("p.hint", t("All your WhatsApp, Messenger and Instagram inboxes share this address.")),
+    w.url.startsWith("https://") ? null : h("p.danger-text.small", t("Meta only calls https addresses. Set the public URL in Settings, General")));
 }
 
 // ---------- agents ----------
@@ -397,6 +534,7 @@ PAGES.assignment = async (el) => {
       toggle(t("Assign new conversations automatically"), s.enabled, (v) => (s.enabled = v)),
       field(t("Strategy"), select([{ value: "least_busy", label: t("Fewest open conversations") }, { value: "round_robin", label: t("Round robin") }], s.strategy, (v) => (s.strategy = v))),
       toggle(t("Only agents who are online"), s.only_online, (v) => (s.only_online = v), t("Agents set themselves online or away from the avatar menu.")),
+      toggle(t("Hand over waiting conversations when an agent goes away"), s.reassign_on_away, (v) => (s.reassign_on_away = v), t("Only conversations where the customer is waiting for an answer move, and only when someone else is available.")),
       toggle(t("Also assign conversations without a team"), s.assign_without_team, (v) => (s.assign_without_team = v)),
       h("p.hint", t("Each team can turn auto-assignment off, and each agent can have a cap on open conversations.")),
       saveBar(() => api("/settings/assignment", { method: "PUT", body: s }))));
@@ -503,6 +641,10 @@ PAGES.ai = async (el) => {
       field(t("API base URL"), base, t("Ollama, LM Studio, vLLM, Groq, OpenRouter and Azure work through the OpenAI-compatible option.")),
       field(t("API key"), key, t("Not needed for a local Ollama model.")),
       h("div.row-2", field(t("Model"), model), field(t("Fast model for translation and summaries"), fast)),
+      h("details.adv", h("summary", t("Model options")),
+        field(t("Longest answer (tokens)"), h("input", { type: "number", min: 256, max: 64000, value: s.max_tokens || 4096, oninput: (e) => (s.max_tokens = +e.target.value) }), t("Reasoning models also use this budget for thinking. If answers come back cut off or empty, raise it.")),
+        h("div.row-2", field(t("Reasoning model"), select([{ value: "", label: t("Decide by the model's name") }, { value: "on", label: t("Yes") }, { value: "off", label: t("No") }], s.reasoning || "", (v) => (s.reasoning = v))),
+          field(t("Reasoning effort"), select([{ value: "", label: t("Provider's default") }, ...["minimal", "low", "medium", "high"].map((x) => ({ value: x, label: t(x) }))], s.reasoning_effort || "", (v) => (s.reasoning_effort = v))))),
       h("div.save-bar", h("button.btn", { onclick: async () => { result.textContent = t("Testing…"); try { await api("/settings/ai", { method: "PUT", body: s }); const r = await api("/ai/test", { method: "POST" }); result.textContent = t("Connected. The model replied: {r}", { r: r.reply }); result.className = "test-result ok"; } catch (e) { result.textContent = e.message; result.className = "test-result err"; } } }, t("Save and test")), result)),
     h("section.card", h("h3", t("AI assistant")), h("p.muted", t("Answers customers first on inboxes where you turn it on, using your help center, actions and MCP tools. Hands off to a person when unsure.")),
       toggle(t("Assistant enabled"), s.assistant_enabled, (v) => (s.assistant_enabled = v)),
@@ -519,8 +661,9 @@ PAGES.ai = async (el) => {
 
 PAGES["ai-actions"] = (el) => configPage(el, "ai_action", t("AI actions"), t("Let the AI do things, not just answer: look up an order, check class availability, book a demo. Each action is an HTTPS endpoint you control."),
   (d) => [(d.method || "POST") + " " + (d.url || "").replace(/^https?:\/\//, "").slice(0, 40), d.agent_only ? t("Copilot only") : t("Assistant and copilot")],
-  (d) => {
+  (d, item) => {
     d.method ||= "POST";
+    if (!item) d.agent_only = true;
     const params = h("textarea.code", { rows: 7, dir: "ltr", value: d.parameters ? JSON.stringify(d.parameters, null, 2) : '{\n  "type": "object",\n  "properties": {\n    "order_id": { "type": "string", "description": "The order number" }\n  },\n  "required": ["order_id"]\n}' });
     const headers = h("textarea.code", { rows: 2, dir: "ltr", value: kvFormat(d.headers), placeholder: "Authorization: Bearer …" });
     const body = h("div",
@@ -528,19 +671,22 @@ PAGES["ai-actions"] = (el) => configPage(el, "ai_action", t("AI actions"), t("Le
       h("div.row-2", field(t("Method"), select(["GET", "POST", "PUT", "PATCH"], d.method, (v) => (d.method = v))), field(t("URL"), h("input", { value: d.url || "", dir: "ltr", placeholder: "https://api.example.com/orders/{{order_id}}", oninput: (e) => (d.url = e.target.value) }))),
       field(t("Headers"), headers, t("One per line. Stored encrypted.")),
       field(t("Parameters (JSON Schema)"), params),
-      toggle(t("Copilot only"), d.agent_only, (v) => (d.agent_only = v), t("Agents can use it from the composer, but the customer-facing assistant can't.")));
+      toggle(t("Copilot only"), d.agent_only, (v) => (d.agent_only = v), t("Agents can use it from the composer, but the customer-facing assistant can't.")),
+      toggle(t("Only looks things up"), d.read_only, (v) => (d.read_only = v), t("The copilot may then use it while drafting. Anything that changes something waits until an agent approves it. GET requests always count as look-ups.")),
+      toggle(t("Leave out the customer's details"), d.omit_contact, (v) => (d.omit_contact = v), t("Otherwise the request also carries the customer's name, email and phone.")));
     body.collect = (dd) => { dd.headers = kvParse(headers.value); try { dd.parameters = JSON.parse(params.value || "{}"); } catch { throw new Error(t("Parameters must be valid JSON")); } };
     return body;
   }, t("Each call is logged as an activity line in the conversation, so you can audit what the AI did."));
 
-PAGES.mcp = (el) => configPage(el, "mcp_server", t("MCP servers"), t("Connect Model Context Protocol servers (Streamable HTTP). Their tools become available to the assistant and copilot."),
-  (d) => [(d.url || "").replace(/^https?:\/\//, "").slice(0, 50), d.allow?.length ? t("{n} tools allowed", { n: d.allow.length }) : t("All tools")],
+PAGES.mcp = (el) => configPage(el, "mcp_server", t("MCP servers"), t("Connect Model Context Protocol servers (Streamable HTTP). Agents use their tools through the copilot."),
+  (d) => [(d.url || "").replace(/^https?:\/\//, "").slice(0, 50), d.allow?.length ? t("{n} tools allowed", { n: d.allow.length }) : t("All tools"), d.customers ? t("Assistant and copilot") : t("Copilot only")],
   (d) => {
     const headers = h("textarea.code", { rows: 2, dir: "ltr", value: kvFormat(d.headers), placeholder: "Authorization: Bearer …" });
     const body = h("div",
       field(t("Server URL"), h("input", { value: d.url || "", dir: "ltr", placeholder: "https://mcp.example.com/mcp", oninput: (e) => (d.url = e.target.value) })),
       field(t("Headers"), headers, t("Stored encrypted.")),
-      field(t("Only allow these tools"), h("input", { value: (d.allow || []).join(", "), dir: "ltr", oninput: (e) => (d.allow = lines(e.target.value)) }), t("Comma separated. Empty allows every tool the server offers.")));
+      field(t("Only allow these tools"), h("input", { value: (d.allow || []).join(", "), dir: "ltr", oninput: (e) => (d.allow = lines(e.target.value)) }), t("Comma separated. Empty allows every tool the server offers.")),
+      toggle(t("The assistant may use these tools with customers"), d.customers, (v) => (d.customers = v), t("Name each tool above first. Whatever they can read or change, a customer can ask the assistant for.")));
     body.collect = (dd) => { dd.headers = kvParse(headers.value); };
     return body;
   }, t("For example, a CRM, booking system or internal database exposed over MCP."));
@@ -550,16 +696,21 @@ PAGES.webhooks = (el) => configPage(el, "webhook", t("Webhooks"), t("Send events
   (d) => [(d.url || "").replace(/^https?:\/\//, "").slice(0, 50), (d.events || []).length ? d.events.join(", ") : t("All events")],
   (d) => {
     d.events ||= []; d.secret ||= rand(20);
+    const secretBox = h("div.secret");
+    const drawSecret = () => mount(secretBox, h("code", d.secret === MASK ? t("Stored. Make a new one if you lost it.") : d.secret), d.secret === MASK ? null : copyBtn(d.secret),
+      h("button.btn.sm", { onclick: () => { d.secret = rand(20); drawSecret(); } }, t("New secret")));
+    drawSecret();
     return h("div", field(t("URL"), h("input", { value: d.url || "", dir: "ltr", placeholder: "https://…", oninput: (e) => (d.url = e.target.value) })),
       h("div.field", h("label", t("Events")), h("div.check-list", S.boot.webhook_events.map((ev) => h("label.check", h("input", { type: "checkbox", checked: d.events.includes(ev), onchange: (e) => { const i = d.events.indexOf(ev); e.target.checked ? i < 0 && d.events.push(ev) : i >= 0 && d.events.splice(i, 1); } }), h("code", ev)))), h("p.hint", t("None selected means every event."))),
-      h("div.field", h("label", t("Signing secret")), h("div.secret", h("code", d.secret), copyBtn(d.secret))));
+      toggle(t("Include private notes"), d.include_notes, (v) => (d.include_notes = v), t("Notes your team writes for each other stay out unless you turn this on.")),
+      h("div.field", h("label", t("Signing secret")), secretBox, h("p.hint", t("Copy it now. It isn't shown again after you save."))));
   }, t("Failed deliveries are retried with backoff for about 30 minutes."));
 
 PAGES["api-keys"] = async (el) => {
   const keys = await api("/api-keys");
   page(el, t("API keys"), t("Every key in the workspace. Agents create their own in Profile and security."),
-    keys.length ? h("table.table", h("thead", h("tr", h("th", t("Name")), h("th", t("Owner")), h("th", t("Key")), h("th", t("Last used")), h("th"))),
-      h("tbody", keys.map((k) => h("tr", h("td", h("b", k.name)), h("td", k.user_name), h("td", h("code", k.prefix + "…")), h("td.muted", k.last_used_at ? ago(k.last_used_at) : t("Never")),
+    keys.length ? h("table.table", h("thead", h("tr", h("th", t("Name")), h("th", t("Owner")), h("th", t("Key")), h("th", t("Access")), h("th", t("Last used")), h("th"))),
+      h("tbody", keys.map((k) => h("tr", h("td", h("b", k.name)), h("td", k.user_name), h("td", h("code", k.prefix + "…")), keyLimits(k), h("td.muted", k.last_used_at ? ago(k.last_used_at) : t("Never")),
         h("td.right", h("button.btn.sm.danger.ghost", { onclick: async () => { if (await confirmDialog(t("Revoke this key?"), t("Anything using it stops working immediately."), { label: t("Revoke") })) { await api("/api-keys/" + k.id, { method: "DELETE" }); PAGES["api-keys"](el); } } }, t("Revoke"))))))) : empty(t("No API keys"), t("Keys are created per agent and act with that agent's permissions.")));
 };
 

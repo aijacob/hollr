@@ -192,7 +192,7 @@ func (a *App) ListUsers(ctx context.Context, includeBots bool) ([]*User, error) 
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*User
+	out := []*User{}
 	for rows.Next() {
 		u, err := scanUser(rows)
 		if err != nil {
@@ -228,7 +228,13 @@ func validEmail(e string) bool {
 	return err == nil && addr.Address == e
 }
 
-func (a *App) CreateUser(ctx context.Context, actor Actor, in UserInput) (*User, error) {
+// newAgent is a validated agent that hasn't been written yet.
+type newAgent struct {
+	id, hash string
+	in       UserInput
+}
+
+func newUser(in UserInput) (*newAgent, error) {
 	in.Email = strings.ToLower(strings.TrimSpace(in.Email))
 	in.Name = strings.TrimSpace(in.Name)
 	if !validEmail(in.Email) {
@@ -237,13 +243,8 @@ func (a *App) CreateUser(ctx context.Context, actor Actor, in UserInput) (*User,
 	if in.Name == "" {
 		return nil, Invalid("Name is required")
 	}
-	if in.RoleID == "" {
-		in.RoleID = "agent"
-	}
-	if in.Locale == "" {
-		in.Locale = "en"
-	}
-	hash := ""
+	in.RoleID, in.Locale = orDefault(in.RoleID, "agent"), orDefault(in.Locale, "en")
+	n := &newAgent{id: db.NewID(), in: in}
 	if in.Password != "" {
 		if err := checkPassword(in.Password); err != nil {
 			return nil, err
@@ -252,26 +253,34 @@ func (a *App) CreateUser(ctx context.Context, actor Actor, in UserInput) (*User,
 		if err != nil {
 			return nil, err
 		}
-		hash = string(h)
+		n.hash = string(h)
 	}
-	id := db.NewID()
+	return n, nil
+}
+
+func (n *newAgent) insert(ctx context.Context, tx *db.Tx) error {
 	now := db.Now()
-	err := a.DB.Tx(ctx, func(tx *db.Tx) error {
-		_, err := tx.X(ctx, `INSERT INTO users (id, email, name, password_hash, role_id, locale, max_open, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, in.Email, in.Name, hash, in.RoleID, in.Locale, in.MaxOpen, now, now)
-		if err != nil {
-			if isUnique(err) {
-				return Invalid("An agent with this email already exists")
-			}
-			return err
-		}
-		return setTeams(ctx, tx, id, in.TeamIDs)
-	})
+	_, err := tx.X(ctx, `INSERT INTO users (id, email, name, password_hash, role_id, locale, max_open, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, n.id, n.in.Email, n.in.Name, n.hash, n.in.RoleID, n.in.Locale, n.in.MaxOpen, now, now)
+	if isUnique(err) {
+		return Invalid("An agent with this email already exists")
+	}
+	if err != nil {
+		return err
+	}
+	return setTeams(ctx, tx, n.id, n.in.TeamIDs)
+}
+
+func (a *App) CreateUser(ctx context.Context, actor Actor, in UserInput) (*User, error) {
+	n, err := newUser(in)
 	if err != nil {
 		return nil, err
 	}
-	a.Audit(ctx, actor, "user.created", "user", id, map[string]any{"email": in.Email})
-	return a.GetUser(ctx, id)
+	if err := a.DB.Tx(ctx, func(tx *db.Tx) error { return n.insert(ctx, tx) }); err != nil {
+		return nil, err
+	}
+	a.Audit(ctx, actor, "user.created", "user", n.id, map[string]any{"email": n.in.Email})
+	return a.GetUser(ctx, n.id)
 }
 
 func setTeams(ctx context.Context, tx *db.Tx, userID string, teams []string) error {
@@ -399,18 +408,23 @@ func (a *App) SetAvailability(ctx context.Context, u *User, availability string)
 	_, err := a.DB.X(ctx, `UPDATE users SET availability = ?, last_seen_at = ? WHERE id = ?`, availability, db.Now(), u.ID)
 	if err == nil {
 		a.Hub.Publish(Event{Type: "agent.availability", Data: map[string]string{"id": u.ID, "availability": availability}})
+		if availability != "online" && a.Assignment().ReassignOnAway {
+			a.reassignWaiting(ctx, u)
+		}
 	}
 	return err
 }
 
-func (a *App) UpdateProfile(ctx context.Context, u *User, name, locale, avatar string) error {
-	if strings.TrimSpace(name) == "" {
-		name = u.Name
+// UpdateProfile changes a person's own profile. Empty name and locale, and a
+// nil avatar, are left as they are.
+func (a *App) UpdateProfile(ctx context.Context, u *User, name, locale string, newAvatar *string) error {
+	name, locale, avatar := orDefault(strings.TrimSpace(name), u.Name), orDefault(locale, u.Locale), u.Avatar
+	if newAvatar != nil {
+		if avatar = strings.TrimSpace(*newAvatar); !validAvatar(avatar) && avatar != u.Avatar {
+			return Invalid("The avatar must be an https:// image address")
+		}
 	}
-	if locale == "" {
-		locale = u.Locale
-	}
-	_, err := a.DB.X(ctx, `UPDATE users SET name=?, locale=?, avatar=?, updated_at=? WHERE id=?`, strings.TrimSpace(name), locale, avatar, db.Now(), u.ID)
+	_, err := a.DB.X(ctx, `UPDATE users SET name=?, locale=?, avatar=?, updated_at=? WHERE id=?`, name, locale, avatar, db.Now(), u.ID)
 	return err
 }
 
@@ -453,7 +467,7 @@ func (a *App) ListRoles(ctx context.Context) ([]Role, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Role
+	out := []Role{}
 	for rows.Next() {
 		var r Role
 		var perms string
@@ -462,6 +476,7 @@ func (a *App) ListRoles(ctx context.Context) ([]Role, error) {
 			return nil, err
 		}
 		r.Builtin = builtin == 1
+		r.Permissions = []string{}
 		_ = json.Unmarshal([]byte(perms), &r.Permissions)
 		out = append(out, r)
 	}
@@ -542,7 +557,7 @@ func (a *App) ListTeams(ctx context.Context) ([]Team, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Team
+	out := []Team{}
 	idx := map[string]int{}
 	for rows.Next() {
 		var t Team
@@ -693,6 +708,24 @@ func (a *App) CanEditRole(ctx context.Context, actor *User, roleID string, next 
 	}
 	if !PermsWithin(actor, validPerms(next)) {
 		return Invalid("You can't give a role permissions you don't have yourself")
+	}
+	return nil
+}
+
+// CanChangeTeams checks that actor may move people in and out of the teams
+// that differ between before and after. Membership decides which
+// conversations someone sees, so it follows the same rule as roles: nobody
+// hands out access they don't have themselves.
+func CanChangeTeams(actor *User, before, after []string) error {
+	if actor.Can("conversations:read_all") {
+		return nil
+	}
+	for _, lists := range [][2][]string{{before, after}, {after, before}} {
+		for _, t := range lists[0] {
+			if !slices.Contains(lists[1], t) && !actor.InTeam(t) {
+				return Invalid("You can only change who is in teams you belong to yourself")
+			}
+		}
 	}
 	return nil
 }

@@ -1,10 +1,10 @@
 // First-run setup, sign in, and the two-factor step.
-import { h, mount, t, field } from "./ui.js";
+import { h, mount, t, field, serverText } from "./ui.js";
 
 async function post(path, body) {
   const res = await fetch("/api" + path, { method: "POST", headers: { "Content-Type": "application/json", "X-Hollr": "1" }, body: JSON.stringify(body), credentials: "same-origin" });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || t("Something went wrong"));
+  if (!res.ok) throw new Error(serverText(data) || t("Something went wrong"));
   return data;
 }
 
@@ -29,6 +29,11 @@ export async function renderAuth(app) {
 function errorBox() { return h("p.form-error", { role: "alert" }); }
 
 function setup(app, info) {
+  // The address in Hollr's log carries the setup code after the #, where it
+  // never reaches a server log. Take it out of the address bar at once.
+  const fromLink = new URLSearchParams(location.hash.slice(1)).get("setup") || "";
+  if (fromLink) history.replaceState(null, "", location.pathname + location.search);
+  const token = h("input", { autocomplete: "off", spellcheck: "false", dir: "ltr", required: true, value: fromLink });
   const ws = h("input", { autocomplete: "organization", placeholder: "Old Port Support", required: true });
   const name = h("input", { autocomplete: "name", required: true });
   const email = h("input", { type: "email", autocomplete: "email", required: true });
@@ -37,15 +42,16 @@ function setup(app, info) {
   frame(app, info, h("form.auth-form", { onsubmit: async (e) => {
     e.preventDefault(); err.textContent = "";
     const btn = e.target.querySelector("button"); btn.disabled = true;
-    try { await post("/setup", { workspace: ws.value, name: name.value, email: email.value, password: pass.value }); location.href = "/settings/inboxes?welcome=1"; }
+    try { await post("/setup", { token: token.value.trim(), workspace: ws.value, name: name.value, email: email.value, password: pass.value }); location.href = "/settings/inboxes?welcome=1"; }
     catch (x) { err.textContent = x.message; btn.disabled = false; }
   } },
     h("h1", t("Set up your workspace")),
     h("p.muted", t("You'll be the admin. You can invite your team right after.")),
+    fromLink ? null : field(t("Setup code"), token, t("Hollr prints it in its log when it starts, or you set it yourself as HOLLR_SETUP_TOKEN.")),
     field(t("Workspace name"), ws), field(t("Your name"), name), field(t("Work email"), email),
     field(t("Password"), pass, t("At least 10 characters.")),
     h("button.btn.primary.block", t("Create workspace")), err));
-  ws.focus();
+  (fromLink ? ws : token).focus();
 }
 
 async function login(app, info) {

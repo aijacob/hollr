@@ -4,7 +4,10 @@ builds:
     env: [CGO_ENABLED=0]
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
-    ldflags: ["-s -w"]
+    ldflags:
+      - -s -w
+      - -X github.com/aijacob/hollr/internal/core.Version={{.Version}}
+      - -X github.com/aijacob/hollr/internal/core.Commit={{.ShortCommit}}
 archives:
   - formats: [tar.gz]
     format_overrides:

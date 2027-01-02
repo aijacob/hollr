@@ -30,8 +30,38 @@ var (
 // autoAssign picks an agent for an unassigned conversation, honouring team
 // membership, availability and each agent's open-conversation cap.
 func (a *App) autoAssign(ctx context.Context, conv *Conversation) {
+	if conv.AssigneeID != "" {
+		return
+	}
+	a.assignTo(ctx, conv, "")
+}
+
+// reassignWaiting hands a leaving agent's conversations to colleagues, if
+// the customer is waiting for an answer. Ones nobody can take stay put.
+func (a *App) reassignWaiting(ctx context.Context, u *User) {
+	rows, err := a.DB.Q(ctx, `SELECT id FROM conversations WHERE assignee_id = ? AND waiting_since > 0 AND status IN `+a.statusesIn(ctx, "open")+` ORDER BY waiting_since LIMIT 100`, u.ID)
+	if err != nil {
+		return
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		if conv, err := a.getConv(ctx, id); err == nil && conv.AssigneeID == u.ID {
+			a.assignTo(ctx, conv, u.ID)
+		}
+	}
+}
+
+// assignTo gives conv to the best available agent other than not.
+func (a *App) assignTo(ctx context.Context, conv *Conversation, not string) {
 	s := a.Assignment()
-	if !s.Enabled || conv.AssigneeID != "" || conv.AIActive {
+	if !s.Enabled || conv.AIActive {
 		return
 	}
 	var candidates []string
@@ -75,6 +105,9 @@ func (a *App) autoAssign(ctx context.Context, conv *Conversation) {
 	}
 	var pool []cand
 	for _, id := range candidates {
+		if id == not {
+			continue
+		}
 		u, err := a.GetUser(ctx, id)
 		if err != nil || u.Status != "active" || u.IsBot || !u.Can("conversations:reply") {
 			continue

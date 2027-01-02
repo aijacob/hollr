@@ -181,7 +181,8 @@ body.offline .offline-bar{display:block}
 .th-title h2{font-size:16px;font-weight:750;display:flex;align-items:baseline;min-width:0;white-space:nowrap}
 .th-title h2 bdi{overflow:hidden;text-overflow:ellipsis;min-width:0}
 .th-title h2 .num{flex:none}
-.th-title .num{color:var(--muted);font-weight:500;margin-inline-start:8px;font-size:14px;unicode-bidi:isolate;direction:ltr}
+.th-title h2{gap:8px}
+.th-title .num{color:var(--muted);font-weight:500;font-size:14px;unicode-bidi:isolate;direction:ltr}
 /* Customer names and previews can be Arabic inside an English UI (or the
    reverse); isolating them keeps "#1006" and punctuation in place. */
 bdi,.row-name,.row-preview{unicode-bidi:isolate}
@@ -232,6 +233,17 @@ audio,video{display:block;margin-top:6px;max-width:300px}
 .msg-status .second{margin-inline-start:-7px}
 .msg-status.read{color:var(--teal)}
 .msg-status.failed{color:var(--coral);gap:4px}
+.msg-status.unknown{color:#7A5600;gap:4px}
+.msg-status .linkbtn{margin-inline-start:6px}
+.msg-note{display:block;margin-top:4px;color:#7A5600}
+.msg-note.quiet{color:var(--muted)}
+.msg-note.bad{color:var(--coral)}
+.msg.out .msg-note{color:#C9CCE0}
+.cc-row{display:flex;align-items:center;gap:8px;padding:6px 14px 0;color:var(--muted);font-size:13px}
+.cc-row input{flex:1;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:3px 0;background:transparent}
+.proposals{display:flex;flex-direction:column;gap:8px;padding:8px 14px 0}
+.proposal{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:9px 12px;border:1px solid var(--note-line);background:var(--signal-soft);border-radius:var(--r)}
+.proposal code{flex:1 1 200px;white-space:pre-wrap;overflow-wrap:anywhere;background:transparent;padding:0}
 .activity{align-self:center;display:flex;gap:8px;align-items:baseline;font-size:12px;color:var(--muted);margin:10px 0 2px;text-align:center;max-width:80%}
 .activity time{color:var(--faint);font-size:11px}
 .visitor-typing{display:flex;align-items:center;gap:8px;padding:4px 20px 8px;font-size:12.5px;color:var(--muted)}
@@ -382,7 +394,7 @@ audio,video{display:block;margin-top:6px;max-width:300px}
 .kpi-label{font-size:12.5px;color:var(--muted);font-weight:600}
 .kpi-value{font-size:26px;font-weight:800;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
 .kpi-sub{font-size:12px;color:var(--muted)}
-.chart{width:100%;height:auto;display:block}
+.chart{direction:ltr;width:100%;height:auto;display:block}
 .chart .grid{stroke:var(--line);stroke-width:1}
 .chart .axis{font-size:11px;fill:var(--muted);font-family:var(--sans)}
 .chart .bar.created{fill:var(--ink)}
@@ -456,6 +468,11 @@ pre.code,textarea.code{font-family:var(--mono)!important;font-size:12.5px;backgr
 textarea.code{background:#fff;color:var(--ink);border:1px solid var(--line-2)}
 .secret{display:flex;align-items:center;gap:8px;margin-bottom:10px}
 .secret code{flex:1;padding:8px 10px;overflow:auto;white-space:nowrap;direction:ltr}
+.checks{list-style:none;margin:10px 0 14px;padding:0;display:flex;flex-direction:column;gap:7px}
+.checks li{display:flex;gap:8px;align-items:flex-start}
+.checks svg{margin-top:3px;flex:none;color:var(--muted)}
+.checks .ok svg{color:var(--teal)} .checks .fail svg{color:var(--coral)} .checks .warn svg{color:var(--signal-deep)}
+.detail{display:block;color:var(--muted);overflow-wrap:anywhere}
 .adv{margin:8px 0 14px;border:1px solid var(--line);border-radius:var(--r);padding:10px 14px}
 .adv summary{cursor:pointer;font-weight:600}
 .rule-rows{display:flex;flex-direction:column;gap:8px;margin-top:6px}

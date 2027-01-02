@@ -8,10 +8,13 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -46,7 +49,18 @@ func (a *App) registerChannels() {
 // HandleWebhook routes /webhooks/{channel}/{inbox} to the right driver.
 func (a *App) HandleWebhook(w http.ResponseWriter, r *http.Request, channel, inboxID string) {
 	inbox, err := a.GetInbox(r.Context(), inboxID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		http.Error(w, "try again", http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil || inbox.Channel != channel || !inbox.Enabled {
+		reason := "no such inbox"
+		if err == nil && !inbox.Enabled {
+			reason = "the inbox is turned off"
+		}
+		if ok, skipped := a.noted.allow("hook404", time.Minute); ok {
+			a.Log.Warn("webhook refused", "reason", reason, "channel", channel, "inbox", truncate(inboxID, 40), "similar_since_last", skipped)
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -58,24 +72,61 @@ func (a *App) HandleWebhook(w http.ResponseWriter, r *http.Request, channel, inb
 	ch.Webhook(r.Context(), inbox, w, r)
 }
 
+// runPollers checks every polled inbox (IMAP), several at once so one slow
+// mail server doesn't hold up the others.
 func (a *App) runPollers(ctx context.Context) {
+	a.pollInboxes(ctx, 8, func(in *Inbox) bool { return in.Channel != "telegram" })
+}
+
+// runTelegramPollers long-polls each bot in polling mode: the request stays
+// open until a message arrives, so replies don't wait for a timer.
+func (a *App) runTelegramPollers(context.Context) {
+	a.pollInboxes(a.quitCtx, 50, func(in *Inbox) bool { return in.Channel == "telegram" })
+}
+
+func (a *App) pollInboxes(ctx context.Context, parallel int, want func(*Inbox) bool) {
 	inboxes, err := a.ListInboxes(ctx)
 	if err != nil {
 		return
 	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, parallel)
 	for _, in := range inboxes {
-		if !in.Enabled {
-			continue
-		}
 		p, ok := a.channels[in.Channel].(PollingChannel)
-		if !ok {
+		if !in.Enabled || !ok || !want(in) {
 			continue
 		}
-		if err := p.Poll(ctx, in); err != nil {
-			a.Log.Warn("poll failed", "inbox", in.Name, "channel", in.Channel, "err", err)
-		}
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					a.Log.Error("poll panic", "inbox", in.Name, "panic", r)
+				}
+				<-slots
+				wg.Done()
+			}()
+			err := p.Poll(ctx, in)
+			if errors.Is(err, errNotPolled) || ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				if ok, skipped := a.noted.allow("poll:"+in.ID+err.Error(), 10*time.Minute); ok {
+					a.Log.Warn("poll failed", "inbox", in.Name, "channel", in.Channel, "err", err, "similar_since_last", skipped)
+				}
+				a.notePoll(ctx, in.ID, err)
+				return
+			}
+			if ok, _ := a.noted.allow("pollok:"+in.ID, 5*time.Minute); ok {
+				a.notePoll(ctx, in.ID, nil)
+			}
+		}()
 	}
+	wg.Wait()
 }
+
+// errNotPolled is returned by Poll for an inbox that isn't set to polling.
+var errNotPolled = errors.New("not polled")
 
 // fetchToAttachment downloads a remote file (channel media) into storage.
 func (a *App) fetchToAttachment(ctx context.Context, url, filename, mimeType string, headers map[string]string) (*Attachment, error) {
@@ -121,10 +172,86 @@ func ptr[T any](v T) *T { return &v }
 
 type liveChatChannel struct{ a *App }
 
-// Send is a no-op: the widget receives messages over its WebSocket the moment
-// they are created.
+// Send has nothing to deliver: the widget receives messages over its
+// WebSocket the moment they are created. But a visitor who has left sees
+// nothing, so a person's reply is followed up by email if they gave one.
 func (c *liveChatChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation, contact *Contact, msg *Message) (string, error) {
+	if msg.SenderType == "agent" && contact.Email != "" {
+		// One email collects everything written in the meantime.
+		_ = c.a.enqueueKeyed(ctx, "widget_email", "widget_email:"+conv.ID, map[string]any{"conversation_id": conv.ID, "since": msg.CreatedAt}, 3*time.Minute)
+	}
 	return "", nil
+}
+
+// jobWidgetEmail sends a visitor the replies they weren't there to see.
+// Only people's replies are mailed, never the AI's: the address is whatever
+// the visitor typed, and nobody should be able to make Hollr mail a stranger
+// by chatting with a bot.
+func (a *App) jobWidgetEmail(ctx context.Context, payload json.RawMessage) error {
+	var p struct {
+		ConversationID string `json:"conversation_id"`
+		Since          int64  `json:"since"`
+	}
+	_ = json.Unmarshal(payload, &p)
+	if a.Hub.CustomerWatching(p.ConversationID) {
+		return nil
+	}
+	conv, err := a.getConv(ctx, p.ConversationID)
+	if err != nil {
+		return nil
+	}
+	contact, err := a.GetContact(ctx, conv.Contact.ID)
+	if err != nil || contact.Email == "" || contact.Blocked {
+		return nil
+	}
+	msgs, err := a.ListMessages(ctx, conv.ID, false, 0, 50)
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, m := range msgs {
+		if m.CreatedAt < p.Since {
+			continue
+		}
+		if m.Kind == "incoming" {
+			return nil // they came back and carried on in the chat
+		}
+		if m.SenderType != "agent" {
+			continue
+		}
+		b.WriteString("<p><b>" + html.EscapeString(m.SenderName) + "</b></p>")
+		if m.ContentType == "html" {
+			b.WriteString(textToHTML(stripHTML(m.Content)))
+		} else {
+			b.WriteString(textToHTML(m.Content))
+		}
+		for _, at := range m.Attachments {
+			b.WriteString(`<p><a href="` + html.EscapeString(a.PublicURL()+at.URL) + `">` + html.EscapeString(at.Filename) + `</a></p>`)
+		}
+	}
+	if b.Len() == 0 {
+		return nil
+	}
+	g := a.General()
+	ar := strings.HasPrefix(conv.Language, "ar")
+	subject, foot, dir := "New reply from "+g.Name, "You're getting this because you left your email in our website chat. To answer, open the chat on our website again.", "ltr"
+	if ar {
+		subject, foot, dir = "رد جديد من "+g.Name, "وصلتك هذه الرسالة لأنك تركت بريدك في دردشة موقعنا. للرد، افتح الدردشة على موقعنا مرة أخرى.", "rtl"
+	}
+	if a.Portal().Enabled {
+		link := `<a href="` + html.EscapeString(a.PublicURL()) + `/portal">`
+		if ar {
+			foot += " أو " + link + "تابع المحادثة هنا</a>."
+		} else {
+			foot += " Or " + link + "continue the conversation here</a>."
+		}
+	}
+	err = a.SendSystemEmail(ctx, contact.Email, subject, `<div dir="`+dir+`">`+b.String()+`<p style="color:#666;font-size:13px">`+foot+`</p></div>`)
+	var ve ValidationError
+	if errors.As(err, &ve) {
+		return nil // email isn't set up
+	}
+	return err
 }
 
 // VisitorToken binds a visitor id to this install so it can't be forged.
@@ -340,13 +467,27 @@ func (c *apiChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation,
 	var cfg APIChannelConfig
 	_ = inbox.Decode(&cfg)
 	if cfg.CallbackURL == "" {
+		// Nothing was pushed anywhere: the app has to fetch the message.
+		msg.Meta["delivery"] = "stored"
 		return "", nil
 	}
-	body := mustJSON(map[string]any{"event": "message.created", "conversation_id": conv.ID, "contact": contact, "message": msg})
+	// The receiving app talks to the customer, so it gets what a customer may
+	// see, not the team's notes about the contact or delivery internals.
+	var userID string
+	for _, i := range contact.Identities {
+		if i.Channel == "api:"+inbox.ID {
+			userID = i.ExternalID
+		}
+	}
+	body := mustJSON(map[string]any{"event": "message.created", "conversation_id": conv.ID, "message": PublicMessage(msg),
+		"contact": map[string]any{"id": contact.ID, "external_id": userID, "name": contact.Name, "email": contact.Email, "phone": contact.Phone}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.CallbackURL, bytes.NewBufferString(body))
 	if err != nil {
 		return "", PermanentError{err.Error()}
 	}
+	// A delivery can be repeated when the answer got lost; the key lets the
+	// receiver drop the second one.
+	req.Header.Set("Idempotency-Key", msg.ID)
 	req.Header.Set("Content-Type", "application/json")
 	mac := hmac.New(sha256.New, []byte(cfg.Secret))
 	mac.Write([]byte(body))
@@ -356,15 +497,15 @@ func (c *apiChannel) Send(ctx context.Context, inbox *Inbox, conv *Conversation,
 		return "", blockedErr(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode >= 500 {
+	if resp.StatusCode >= 500 || resp.StatusCode == 429 {
 		return "", fmt.Errorf("callback returned %d", resp.StatusCode)
+	}
+	if resp.StatusCode >= 400 {
+		return "", PermanentError{fmt.Sprintf("callback returned %d", resp.StatusCode)}
 	}
 	if resp.StatusCode >= 300 {
 		// Redirects aren't followed: a callback that moves must be updated.
 		return "", PermanentError{fmt.Sprintf("callback returned %d (redirects aren't followed)", resp.StatusCode)}
-	}
-	if resp.StatusCode >= 400 {
-		return "", PermanentError{fmt.Sprintf("callback returned %d", resp.StatusCode)}
 	}
 	return "", nil
 }
@@ -379,9 +520,11 @@ func (c *apiChannel) Webhook(ctx context.Context, inbox *Inbox, w http.ResponseW
 	body := readBody(r)
 	if cfg.Secret == "" || (!verifyHMAC(cfg.Secret, body, r.Header.Get("X-Hollr-Signature")) &&
 		subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Hollr-Secret")), []byte(cfg.Secret)) != 1) {
+		c.a.webhookProblem(ctx, inbox.ID, inbox.Channel, "bad_signature", "neither X-Hollr-Signature nor X-Hollr-Secret matched")
 		http.Error(w, "bad signature", http.StatusUnauthorized)
 		return
 	}
+	c.a.noteWebhook(ctx, inbox.ID)
 	var p struct {
 		Contact struct {
 			ID    string `json:"id"`
@@ -399,12 +542,12 @@ func (c *apiChannel) Webhook(ctx context.Context, inbox *Inbox, w http.ResponseW
 	hint := ContactInput{Name: &p.Contact.Name, Email: &p.Contact.Email, Phone: &p.Contact.Phone}
 	contact, err := c.a.ResolveContact(ctx, "api:"+inbox.ID, p.Contact.ID, hint)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		c.refuse(w, inbox, err)
 		return
 	}
 	conv, msg, err := c.a.ReceiveMessage(ctx, InboundMessage{Inbox: inbox, Contact: contact, Content: p.Content, ExternalID: p.MessageID})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		c.refuse(w, inbox, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -414,4 +557,15 @@ func (c *apiChannel) Webhook(ctx context.Context, inbox *Inbox, w http.ResponseW
 		out["message_id"] = msg.ID
 	}
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// refuse answers 400 when the request itself is the problem and 503 when
+// trying again can help, so the calling app knows which it is.
+func (c *apiChannel) refuse(w http.ResponseWriter, inbox *Inbox, err error) {
+	if skippable(err) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	c.a.Log.Warn("api channel receive", "inbox", inbox.Name, "err", err)
+	http.Error(w, "try again", http.StatusServiceUnavailable)
 }

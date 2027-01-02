@@ -1,14 +1,22 @@
 # Single container with embedded SQLite. For Postgres, set HOLLR_DATABASE_URL.
+# Run one Hollr container per database: it isn't built to run as several.
 services:
   hollr:
-    build: .
     image: ghcr.io/aijacob/hollr:latest
+    build: . # used by "docker compose up --build" to run your own copy
     restart: unless-stopped
+    # Lets a message that is being sent finish before the container stops.
+    stop_grace_period: 45s
     ports:
-      - "9000:9000"
+      # Only this machine can connect. Put a reverse proxy with HTTPS in
+      # front, or change it to "9000:9000" to open it to your network.
+      - "127.0.0.1:9000:9000"
     environment:
       HOLLR_URL: "http://localhost:9000"
       # HOLLR_DATABASE_URL: "postgres://hollr:hollr@db:5432/hollr?sslmode=disable"
+      # Behind a proxy in another container (Traefik, Coolify, Caddy), name
+      # its network so visitors' real addresses are used:
+      # HOLLR_TRUSTED_PROXIES: "private"
     volumes:
       - hollr-data:/data
 volumes:

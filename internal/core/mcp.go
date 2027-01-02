@@ -20,12 +20,18 @@ type MCPServer struct {
 	URL     string            `json:"url"`
 	Headers map[string]string `json:"headers"`
 	Allow   []string          `json:"allow"` // optional allow-list of tool names
+	// Customers opens the tools named in Allow to the customer-facing
+	// assistant. Without it only agents use them, through the copilot.
+	Customers bool `json:"customers"`
 }
 
 type mcpTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
+	Annotations struct {
+		ReadOnly bool `json:"readOnlyHint"`
+	} `json:"annotations"`
 }
 
 type mcpSession struct {
@@ -68,7 +74,7 @@ func (a *App) mcpCall(ctx context.Context, srv MCPServer, sess *mcpSession, meth
 	}
 	resp, err := a.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, scrubURL(err)
 	}
 	defer resp.Body.Close()
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
@@ -138,6 +144,7 @@ func (a *App) mcpCall(ctx context.Context, srv MCPServer, sess *mcpSession, meth
 }
 
 func (a *App) mcpSession(ctx context.Context, key string, srv MCPServer) (*mcpSession, error) {
+	key += hashToken(mustJSON(srv)) // an edited server starts a new session
 	mcpMu.Lock()
 	sess := mcpSessions[key]
 	if sess == nil {
@@ -207,7 +214,11 @@ func (a *App) MCPCallTool(ctx context.Context, key string, srv MCPServer, name s
 	defer sess.mu.Unlock()
 	var params map[string]any
 	_ = json.Unmarshal(args, &params)
-	raw, err := a.mcpCall(ctx, srv, sess, "tools/call", map[string]any{"name": name, "arguments": params}, false)
+	callParams := map[string]any{"name": name, "arguments": params}
+	if key, ok := ctx.Value(idempotencyKey).(string); ok {
+		callParams["_meta"] = map[string]any{"hollr/idempotencyKey": key}
+	}
+	raw, err := a.mcpCall(ctx, srv, sess, "tools/call", callParams, false)
 	if err != nil {
 		return "", err
 	}
